@@ -47,6 +47,9 @@ a later load can tell whether the panel already shows the right data. A failed r
 - **Do** end runs with `stopPanels()`. It aborts, unsubscribes and settles the loading state together.
 - **Do** stop a run only when its result is obsolete. `panelDataConfig()` decides this for config
   changes. A layout change keeps requests and streams alive.
+- **Do** let the run tell whether a panel needs a query. A refresh of an inactive panel ends its run, and
+  `setPanelActive()` then queries only a panel without a run for the current inputs. **Don't** add a flag
+  for "outdated".
 - **Do** include every input that affects the result in the cache key (`cacheKey()`) and in `inputs` in
   `buildPanelQueryContext()`.
 
@@ -68,6 +71,7 @@ a later load can tell whether the panel already shows the right data. A failed r
 
 - **Do** treat `refreshAll()` as a request for new data. Only `cacheTtlMs` allows a cached answer
   ([decisions/0001](../decisions/0001-refresh-queries-unless-ttl.md)).
+- **Do** keep one result per request, so that the cache cannot grow with the values a user tries.
 
 ## Variables
 

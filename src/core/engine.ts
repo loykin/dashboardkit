@@ -61,9 +61,8 @@ interface EngineStore {
 // ─── Panel Cache ────────────────────────────────────────────────────────────────
 
 interface PanelCacheEntry {
-  panelId: string
-  requestId: string
-  datasourceUid: string
+  /** What the result was queried with, see cacheKey() */
+  key: string
   value: QueryResult
   timestamp: number
   /** undefined: reused only until the next refreshAll() */
@@ -116,9 +115,8 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
   const panelMap = new Map<string, PanelPluginDef>(panelDefs.map((p) => [p.id, p]))
   const transformRegistry = new Map<string, TransformPluginDef>()
 
-  // P0-3: metadata-based cache + secondary index by panelId
-  const cache = new Map<string, PanelCacheEntry>()
-  const cacheKeysByPanelId = new Map<string, Set<string>>()
+  // The latest result of each request, by panel id and request id
+  const cache = new Map<string, Map<string, PanelCacheEntry>>()
 
   const panelRuns = new Map<string, PanelRun>()
   const panelExpanders: PanelExpander[] = buildPanelExpanders(customPanelExpanders)
@@ -231,50 +229,31 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
 
   // ─── Cache helpers ────────────────────────────────────────────────────────────
 
+  // Everything the result of a request depends on
   function cacheKey(
-    panelId: string,
-    requestId: string,
-    dsUid: string,
-    dataRequestJson: string,
+    request: DataRequestConfig,
     variables: Record<string, string | string[]>,
-    tr?: { from: string; to: string },
+    tr: { from: string; to: string } | undefined,
   ): string {
-    const authKey = store.getState().authContext.subject?.id ?? 'anonymous'
-    return `${panelId}::${requestId}::${dsUid}::${authKey}::${dataRequestJson}::${stableJson(variables)}::${tr?.from ?? ''}::${tr?.to ?? ''}`
+    return stableJson([request, store.getState().authContext.subject?.id ?? null, variables, tr ?? null])
   }
 
-  function setCache(key: string, entry: Omit<PanelCacheEntry, 'timestamp'>): void {
-    const full: PanelCacheEntry = { ...entry, timestamp: Date.now() }
-    cache.set(key, full)
-    let keys = cacheKeysByPanelId.get(entry.panelId)
-    if (!keys) {
-      keys = new Set()
-      cacheKeysByPanelId.set(entry.panelId, keys)
-    }
-    keys.add(key)
-  }
-
-  function clearCache(): void {
-    cache.clear()
-    cacheKeysByPanelId.clear()
+  function setCache(panelId: string, requestId: string, entry: PanelCacheEntry): void {
+    const entries = cache.get(panelId) ?? new Map<string, PanelCacheEntry>()
+    cache.set(panelId, entries.set(requestId, entry))
   }
 
   // An explicit refresh must reach the datasource unless a TTL says otherwise.
   function dropCacheWithoutTtl(): void {
-    for (const [key, entry] of cache) {
-      if (entry.ttlMs !== undefined) continue
-      cache.delete(key)
-      cacheKeysByPanelId.get(entry.panelId)?.delete(key)
+    for (const entries of cache.values()) {
+      for (const [requestId, entry] of entries) {
+        if (entry.ttlMs === undefined) entries.delete(requestId)
+      }
     }
   }
 
   function invalidatePanelCache(panelIds: string[]): void {
-    for (const pid of panelIds) {
-      const keys = cacheKeysByPanelId.get(pid)
-      if (!keys) continue
-      for (const key of keys) cache.delete(key)
-      cacheKeysByPanelId.delete(pid)
-    }
+    for (const panelId of panelIds) cache.delete(panelId)
   }
 
   // ─── Authorization helpers ────────────────────────────────────────────────────
@@ -364,6 +343,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     const nextIds = new Set(nextInstances.map((p) => p.id))
     const removedIds = Object.keys(store.getState().panels).filter((id) => !nextIds.has(id))
     stopPanels(removedIds)
+    invalidatePanelCache(removedIds)
 
     store.setState((s) => {
       const panels = { ...s.panels }
@@ -466,7 +446,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     const isCurrentLoad = trackLoad()
 
     varEngine.load(nextConfig.variables)
-    clearCache()
+    cache.clear()
     emit({ type: 'config-changed', config: nextConfig })
     const { changedVars } = announceStateChange(lastState)
 
@@ -656,9 +636,8 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     let stale = false
     const results: QueryResult[] = []
     for (const request of activeRequests) {
-      const key = cacheKey(panelId, request.id, request.uid, JSON.stringify(request), variables, tr)
-      const cached = cache.get(key)
-      if (!cached) return null
+      const cached = cache.get(panelId)?.get(request.id)
+      if (cached?.key !== cacheKey(request, variables, tr)) return null
       const ttl = effectiveCacheTtlMs(request)
       if (ttl !== undefined && now - cached.timestamp > ttl) {
         // Stale entry: still serve stale data when staleWhileRevalidate is set
@@ -718,13 +697,13 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
   ): Promise<QueryResult[]> {
     return Promise.all(
       activeRequests.map(async (request) => {
-        const key = cacheKey(panelId, request.id, request.uid, JSON.stringify(request), variables, tr)
+        const key = cacheKey(request, variables, tr)
         const result = await datasourceAdapter.query(
           request,
           buildDatasourceContext(cfg, panelId, request.id, variables, tr, run.controller.signal),
         )
         assertCurrentRun(panelId, run)
-        setCache(key, { panelId, requestId: request.id, datasourceUid: request.uid, value: result, ttlMs: effectiveCacheTtlMs(request) })
+        setCache(panelId, request.id, { key, value: result, timestamp: Date.now(), ttlMs: effectiveCacheTtlMs(request) })
         return { ...result, requestId: request.id }
       }),
     )
@@ -742,7 +721,12 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     const pcfg = instance.config
 
     const panelState = store.getState().panels[panelId]
-    if (!panelState?.active) return
+    if (!panelState) return
+    if (!panelState.active) {
+      // Without its run, the panel is queried when it becomes active, see setPanelActive()
+      if (opts.supersede !== false && panelRuns.has(panelId)) stopPanels([panelId])
+      return
+    }
 
     const { activeRequests, variables, tr, failedVariable, inputs } = buildPanelQueryContext(cfg, instance)
     if (activeRequests.length === 0) {
@@ -919,7 +903,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     if (timeChanged) {
       const range = getEffectiveTimeRange()
       if (range) emit({ type: 'time-range-changed', range })
-      clearCache()
+      cache.clear()
     }
     return { changedVars, timeChanged }
   }
@@ -1002,7 +986,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       varEngine.load(parsed.variables)
       lastState = readState()
       syncPanelInstances()
-      clearCache()
+      cache.clear()
       emit({ type: 'config-changed', config: parsed })
       clearSelections(panelSelections.keys())
 
@@ -1119,6 +1103,13 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       }
     },
 
+    setPanelActive(panelId, active) {
+      const panel = store.getState().panels[panelId]
+      if (!panel || panel.active === active) return
+      patchPanel(panelId, { active })
+      if (active) void executePanel(panelId, { supersede: false })
+    },
+
     async refreshPanel(panelId) {
       invalidatePanelCache([panelId])
       await executePanel(panelId)
@@ -1193,7 +1184,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     },
 
     async removePanel(panelId, options = {}) {
-      const { refresh = false, invalidateCache = true } = options
+      const { refresh = false } = options
       const cfg = store.getState().config
       if (!cfg) return
 
@@ -1210,7 +1201,6 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
 
       commitPanelConfig(nextConfig)
       clearSelections([...affectedIds, panelId])
-      if (invalidateCache) invalidatePanelCache(affectedIds)
       if (refresh) await refreshAllPanels()
     },
 
@@ -1267,14 +1257,14 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       // A new default time range applies at once if the user has not selected one
       const allQueried = await handleStateChange()
       if (refresh && !allQueried) {
-        clearCache()
+        cache.clear()
         await refreshAllPanels()
       }
     },
 
     setAuthContext(context) {
       store.setState({ authContext: context })
-      clearCache()
+      cache.clear()
       void api.refreshVariables()
     },
 
@@ -1387,7 +1377,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       if (panelIds) {
         invalidatePanelCache(panelIds)
       } else {
-        clearCache()
+        cache.clear()
       }
     },
 

@@ -1331,3 +1331,35 @@ test('a config loaded after abortAll is a new visit and queries fresh data', asy
   await settle()
   assert.deepEqual(queried().panels.sort(), ['p', 'q', 'r'])
 })
+
+// ─── 25. One cached result per request ────────────────────────────────────────
+
+test('the cache keeps only the latest result of a request', async () => {
+  const { engine, calls } = setup({ cacheTtlMs: 60_000 })
+  engine.load(dashboard({
+    variables: [{ name: 'other', type: 'custom', options: { values: 'a,b' } }],
+    panels: [panel('p')],
+  }))
+  await settle()
+  const refreshWith = async (value: string) => {
+    engine.setVariable('other', value)
+    await settle()
+    await engine.refreshAll()
+  }
+  await refreshWith('b')
+  await refreshWith('b')
+  await refreshWith('a')
+  assert.deepEqual(calls.map((c) => c.variables['other']), ['a', 'b', 'a'])
+})
+
+test('a panel refreshed while inactive uses a result within its TTL when it returns', async () => {
+  const { engine, calls } = setup({ cacheTtlMs: 60_000 })
+  engine.load(dashboard({ panels: [panel('p')] }))
+  await settle()
+  engine.setPanelActive('p', false)
+  await engine.refreshAll()
+  engine.setPanelActive('p', true)
+  await settle()
+  assert.equal(calls.length, 1)
+  assert.ok(engine.getPanel('p')?.data)
+})

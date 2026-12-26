@@ -14,7 +14,6 @@ import type {
   VariableOption,
   VariableState,
 } from '../schema'
-import { getStore } from '../internal/store-access'
 import type { EngineStore } from '../internal/store-access'
 import { useEngineState } from '../internal/use-engine-state'
 
@@ -134,15 +133,13 @@ export function usePanel<TData = unknown>(
   engine: CoreEngineAPI,
   panelId: string,
 ): UsePanelResult<TData> {
-  const store = getStore(engine)
-
   const empty = useMemo<PanelState>(
     () => ({ id: panelId, data: null, rawData: null, loading: false, error: null, width: 0, height: 0, active: true, streaming: false }),
     [panelId],
   )
   const panelState = useEngineState(engine, (s) => s.panels[panelId]) ?? empty
 
-  // IntersectionObserver — toggle active state on viewport enter/exit
+  // IntersectionObserver — report viewport enter/exit to the engine
   const observerRef = useRef<IntersectionObserver | null>(null)
   const elementRef = useRef<HTMLElement | null>(null)
 
@@ -156,22 +153,14 @@ export function usePanel<TData = unknown>(
       if (!el) return
 
       observerRef.current = new IntersectionObserver(
-        ([entry]) => {
-          const active = entry?.isIntersecting ?? false
-          const cur = store.getState().panels[panelId]
-          if (!cur || cur.active === active) return
-          // Update active state
-          store.setState((s) => ({
-            panels: { ...s.panels, [panelId]: { ...s.panels[panelId]!, active } },
-          }))
-          // Refresh immediately when entering the viewport
-          if (active) void engine.refreshPanel(panelId)
+        (entries) => {
+          engine.setPanelActive(panelId, entries[entries.length - 1]?.isIntersecting ?? false)
         },
         { threshold: 0.01 },
       )
       observerRef.current.observe(el)
     },
-    [store, engine, panelId],
+    [engine, panelId],
   )
 
   useEffect(() => () => observerRef.current?.disconnect(), [])

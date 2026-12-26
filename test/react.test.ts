@@ -112,6 +112,58 @@ test('a panel outside the viewport is not refreshed until it is visible again', 
   assert.equal(calls.length, 2)
 })
 
+test('a panel that becomes visible again is queried only if its result is outdated', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({
+    variables: [{ name: 'env', type: 'custom', options: { values: 'a,b' } }],
+    panels: [panel('a', { dataRequests: [{ id: 'main', uid: 'ds', type: 'test', query: '$env' }] })],
+  }))
+  const { container } = render(createElement(Grid, { engine }))
+  await settle()
+  const element = container.querySelector('[data-panel=a]')!
+  const whileHidden = async (change: () => unknown) => {
+    calls.length = 0
+    act(() => setVisible(element, false))
+    await act(async () => { await change() })
+    await settle()
+    assert.equal(calls.length, 0)
+    act(() => setVisible(element, true))
+    await settle()
+    return calls.length
+  }
+
+  assert.equal(await whileHidden(() => {}), 0)
+  assert.equal(await whileHidden(() => engine.setVariable('env', 'b')), 1)
+  assert.equal(await whileHidden(() => engine.refreshPanel('a')), 1)
+  assert.equal(await whileHidden(() => engine.refreshAll()), 1)
+  assert.equal(await whileHidden(() => {}), 0)
+})
+
+test('scrolling a loading panel out and back keeps its request', async () => {
+  const signals: Array<AbortSignal | undefined> = []
+  let respond!: () => void
+  const gate = new Promise<void>((resolve) => { respond = resolve })
+  const { engine } = setup({
+    async query(_request, context) {
+      signals.push(context.signal)
+      await gate
+      return tableRowsToQueryResult({ columns: [{ name: 'v' }], rows: [[1]] })
+    },
+  })
+  engine.load(dashboard({ panels: [panel('a')] }))
+  const { container } = render(createElement(Grid, { engine }))
+  await settle()
+  const element = container.querySelector('[data-panel=a]')!
+  act(() => setVisible(element, false))
+  act(() => setVisible(element, true))
+  await settle()
+  await act(async () => respond())
+  await settle()
+  assert.deepEqual(signals.map((s) => s?.aborted), [false])
+  assert.equal(engine.getPanel('a')?.loading, false)
+  assert.notEqual(engine.getPanel('a')?.data, null)
+})
+
 test('leaving and returning with a stable config completes every panel', async () => {
   const { engine } = setup()
   const config = dashboard({ panels: [panel('a')] })

@@ -81,7 +81,8 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Do** handle `loading`, `error` and empty data in every viewer. Keep showing existing `data` while
   `loading` is true, or auto refresh flashes the panel.
 - **Do** attach `ref` from the render props to the panel root. It enables viewport virtualization:
-  a panel outside the viewport is not refreshed until it scrolls into view.
+  a panel outside the viewport is not refreshed until it scrolls into view. Scrolling alone does not
+  query again.
 - **Do** read options through `applyOptionDefaults(schema, options)`. Saved configs may lack fields
   added later.
 - **Don't** fetch inside a viewer. The request would bypass variables, authorization, caching and

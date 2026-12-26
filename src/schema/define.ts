@@ -129,6 +129,11 @@ export interface CoreEngineAPI {
   getPanelInstance(instanceId: string): PanelRuntimeInstance | undefined
   getPanelDependencies(panelId: string): PanelDependencyInfo | null
   getPanelReadiness(panelId: string): PanelReadiness | null
+  /**
+   * Tells the engine whether a panel is in view. An inactive panel is not queried. Once
+   * active again, it is queried only if a refresh or a change made its result outdated.
+   */
+  setPanelActive(panelId: string, active: boolean): void
   refreshPanel(panelId: string): Promise<void>
   refreshAll(): Promise<void>
   addPanel(
@@ -142,7 +147,11 @@ export interface CoreEngineAPI {
   ): Promise<void>
   removePanel(
     panelId: string,
-    options?: { refresh?: boolean; invalidateCache?: boolean },
+    options?: {
+      refresh?: boolean
+      /** @deprecated No effect. A removed panel never leaves cached results. */
+      invalidateCache?: boolean
+    },
   ): Promise<void>
   validatePanelOptions(type: string, options: unknown, validationOptions?: ValidateOptionSchemaOptions): ValidationResult
   validateDataRequest(request: DataRequestInput): ValidationResult

@@ -301,14 +301,19 @@ interface DashboardDatasourceContext {
 
 ### Caching
 
-Results are cached per panel, request, variables, time range, and user. Set
-`cacheTtlMs` on the adapter or on a data request to choose how long a result is
-reused.
+The latest result of each panel request is cached. It is reused only for the same
+request, variables, time range, and user. Set `cacheTtlMs` on the adapter or on a
+data request to choose how long it is reused.
 
 | | No `cacheTtlMs` | With `cacheTtlMs` |
 |---|---|---|
 | `refreshAll()`, auto refresh | Queries again | Uses the cache until the TTL expires |
 | `refreshPanel(id)` | Queries again | Queries again |
+
+A panel outside the viewport is not queried. When it returns, it is queried only if
+a refresh or a change made its result outdated in the meantime. `usePanel` and
+`DashboardGrid` report this through the panel ref. Without them, call
+`engine.setPanelActive(panelId, active)`.
 
 With `staleWhileRevalidate: true`, an expired result is shown while the new one
 loads. `invalidateCache(panelIds?)` drops cached results regardless of TTL.
@@ -683,6 +688,7 @@ engine.getPanelInstances()                        // runtime-expanded instances
 engine.getPanelInstance(instanceId)
 engine.getPanelDependencies(panelId)              // which variables a panel depends on
 engine.getPanelReadiness(panelId)
+engine.setPanelActive(panelId, active)            // in view or not; usePanel calls it
 engine.refreshPanel(panelId)                      // always queries again
 engine.refreshAll()                               // respects cacheTtlMs
 engine.validatePanelOptions(type, options)
