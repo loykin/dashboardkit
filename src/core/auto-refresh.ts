@@ -1,3 +1,4 @@
+import { parseRefreshInterval } from '../query/refresh-interval'
 import type { CoreEngineAPI } from '../schema'
 
 export interface AutoRefreshAddon {
@@ -6,25 +7,10 @@ export interface AutoRefreshAddon {
   isRunning(): boolean
 }
 
-const REFRESH_INTERVAL_MS: Record<string, number> = {
-  '5s': 5_000,
-  '10s': 10_000,
-  '30s': 30_000,
-  '1m': 60_000,
-  '5m': 5 * 60_000,
-  '15m': 15 * 60_000,
-  '30m': 30 * 60_000,
-  '1h': 60 * 60_000,
-}
-
-function refreshToMs(refresh: string | undefined): number | null {
-  if (!refresh) return null
-  return REFRESH_INTERVAL_MS[refresh] ?? null
-}
-
 export function createAutoRefreshAddon(engine: CoreEngineAPI): AutoRefreshAddon {
   let timer: ReturnType<typeof setTimeout> | null = null
   let running = false
+  let scheduledInterval: number | null = null
 
   function clearTimer(): void {
     if (timer) clearTimeout(timer)
@@ -35,17 +21,19 @@ export function createAutoRefreshAddon(engine: CoreEngineAPI): AutoRefreshAddon 
     clearTimer()
     if (!running) return
 
-    const interval = refreshToMs(engine.getRefresh())
-    if (interval === null) return
+    scheduledInterval = parseRefreshInterval(engine.getRefresh())
+    if (scheduledInterval === null) return
 
     timer = setTimeout(() => {
       timer = null
       void Promise.resolve(engine.refreshAll()).finally(schedule)
-    }, interval)
+    }, scheduledInterval)
   }
 
   engine.subscribe((event) => {
-    if (event.type === 'refresh-changed') schedule()
+    // load() sets the interval without a refresh-changed event
+    if (event.type !== 'refresh-changed' && event.type !== 'config-changed') return
+    if (parseRefreshInterval(engine.getRefresh()) !== scheduledInterval) schedule()
   })
 
   return {
@@ -57,6 +45,7 @@ export function createAutoRefreshAddon(engine: CoreEngineAPI): AutoRefreshAddon 
 
     stop() {
       running = false
+      scheduledInterval = null
       clearTimer()
     },
 

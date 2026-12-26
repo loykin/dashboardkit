@@ -99,7 +99,8 @@ function writeSnapshotToParams(
   for (const [name, value] of Object.entries(snapshot.variables)) {
     const key = `${keys.variablePrefix}${name}`
     if (Array.isArray(value)) {
-      for (const item of value) params.append(key, item)
+      // An empty selection is written as "", or it would look like an unset variable
+      for (const item of value.length > 0 ? value : ['']) params.append(key, item)
     } else {
       params.set(key, value)
     }

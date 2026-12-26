@@ -24,7 +24,7 @@ function makeConfig(): DashboardInput {
   }
 }
 
-test('cross-filter variables are merged into panel query effective variables', async () => {
+test('a selection filters the other panels but not its source', async () => {
   const received: Record<string, DashboardDatasourceQueryContext> = {}
 
   const ds = defineDatasource({
@@ -45,8 +45,8 @@ test('cross-filter variables are merged into panel query effective variables', a
   // wait for auto-refresh triggered by setPanelSelection
   await new Promise<void>((r) => setTimeout(r, 50))
 
-  // Both panels should receive the cross-filter variable
-  assert.equal(received['p1']?.variables['country'], 'US', 'p1 receives cross-filter')
+  // The panel that made the selection keeps showing all of its choices
+  assert.equal(received['p1']?.variables['country'], undefined, 'p1 is not filtered by its own selection')
   assert.equal(received['p2']?.variables['country'], 'US', 'p2 receives cross-filter')
 })
 
@@ -169,7 +169,7 @@ test('cross-filter is cleared on dashboard load', async () => {
   assert.deepEqual(cf.getPanelSelections(), {}, 'selections empty after reload')
 })
 
-test('multiple panel selections are merged for all panels', async () => {
+test('multiple panel selections are merged for the panels they did not come from', async () => {
   const received: Record<string, DashboardDatasourceQueryContext> = {}
   const ds = defineDatasource({
     uid: 'ds',
@@ -190,9 +190,11 @@ test('multiple panel selections are merged for all panels', async () => {
   cf.setPanelSelection('p2', { region: 'west' })
   await new Promise<void>((r) => setTimeout(r, 50))
 
-  // Both filters should be merged into all panels' queries
-  assert.equal(received['p1']?.variables['country'], 'US')
-  assert.equal(received['p1']?.variables['region'], 'west')
-  assert.equal(received['p2']?.variables['country'], 'US')
-  assert.equal(received['p2']?.variables['region'], 'west')
+  // Each panel gets the other panel's filter
+  assert.deepEqual(received['p1']?.variables, { region: 'west' })
+  assert.deepEqual(received['p2']?.variables, { country: 'US' })
+
+  // A panel without a selection gets both
+  await engine.addPanel({ ...makeConfig().panels[0]!, id: 'p3' })
+  assert.deepEqual(received['p3']?.variables, { country: 'US', region: 'west' })
 })

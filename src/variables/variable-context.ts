@@ -2,17 +2,21 @@ import { parseTimeRange } from '../query/time-utils'
 import { buildBuiltinMap } from './builtins'
 import type { BuiltinVariable } from './builtins'
 
-// Builtins are defined over ISO timestamps, so relative expressions such as
-// "now-6h" must be resolved first. Unparseable input is passed through.
-function resolveBuiltinTimeRange(
-  timeRange: { from: string; to: string } | undefined,
-): { from: string; to: string } {
-  const range = timeRange ?? { from: 'now', to: 'now' }
+export interface ResolvedTimeRange {
+  from: string
+  to: string
+  /** The original expressions, such as "now-6h" */
+  raw: { from: string; to: string }
+}
+
+// Every datasource context and builtin gets its time range from here.
+// Unparseable input is passed through.
+export function resolveTimeRange(raw: { from: string; to: string }): ResolvedTimeRange {
   try {
-    const { from, to } = parseTimeRange(range)
-    return { from: from.toISOString(), to: to.toISOString() }
+    const { from, to } = parseTimeRange(raw)
+    return { from: from.toISOString(), to: to.toISOString(), raw }
   } catch {
-    return range
+    return { from: raw.from, to: raw.to, raw }
   }
 }
 
@@ -23,7 +27,7 @@ export function buildCtxBuiltins(
 ): Record<string, string> {
   return buildBuiltinMap(
     {
-      timeRange: resolveBuiltinTimeRange(timeRange),
+      timeRange: resolveTimeRange(timeRange ?? { from: 'now', to: 'now' }),
       dashboard,
     },
     extraBuiltins,

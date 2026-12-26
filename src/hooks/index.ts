@@ -426,7 +426,7 @@ export interface UseImeInputResult {
 
 // ─── useAnnotations ─────────────────────────────────────────────────────────────
 // Fetch annotation events for the current time range.
-// Refetches when the engine fires time-range-changed events.
+// Refetches when a dashboard is loaded or its config or time range changes.
 
 export interface UseAnnotationsResult {
   annotations: Annotation[]
@@ -442,23 +442,38 @@ export function useAnnotations(
   const [annotations, setAnnotations] = useState<Annotation[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const timeRangeRef = useRef(timeRange)
-  timeRangeRef.current = timeRange
+  const latestFetch = useRef<symbol | null>(null)
+  const { from, to } = timeRange ?? {}
 
   const fetch = useCallback(() => {
+    const current = Symbol()
+    latestFetch.current = current
     setLoading(true)
     setError(null)
-    engine.queryAnnotations().then(
-      (result) => { setAnnotations(result); setLoading(false) },
-      (err: unknown) => { setError(err instanceof Error ? err.message : String(err)); setLoading(false) },
+    const range = from !== undefined && to !== undefined ? { from, to } : undefined
+    engine.queryAnnotations(range).then(
+      (result) => {
+        if (latestFetch.current !== current) return
+        setAnnotations(result)
+        setLoading(false)
+      },
+      (err: unknown) => {
+        if (latestFetch.current !== current) return
+        setError(err instanceof Error ? err.message : String(err))
+        setLoading(false)
+      },
     )
-  }, [engine])
+  }, [engine, from, to])
 
   useEffect(() => {
     fetch()
-    return engine.subscribe((e) => {
-      if (e.type === 'time-range-changed') fetch()
+    const unsubscribe = engine.subscribe((e) => {
+      if (e.type === 'time-range-changed' || e.type === 'config-changed') fetch()
     })
+    return () => {
+      latestFetch.current = null
+      unsubscribe()
+    }
   }, [engine, fetch])
 
   return { annotations, loading, error, refresh: fetch }

@@ -31,6 +31,7 @@ does.
 | Variable options and status | Variable engine | Variable resolution |
 | Panel instances | Engine store, derived from config and variables | `syncPanelInstances()` |
 | Panel data | Engine store | `executePanel()` |
+| Running queries and streams | `panelRuns` in the engine | `beginRun()`, `stopPanels()` |
 | Cross-filter selections | Engine memory, never saved | `setPanelQueryScope()` |
 
 ## Flow of a variable change

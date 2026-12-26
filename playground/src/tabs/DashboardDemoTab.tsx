@@ -58,12 +58,8 @@ const mockDs = defineDatasource({
     await new Promise((r) => setTimeout(r, 300 + Math.random() * 200))
 
     const country = (variables['country'] as string) ?? 'KR'
-    const city = variables['city'] as string | undefined
-    const repeatCity = variables['repeatCity'] as string | undefined
-    const selectedCity = repeatCity || city
-    const rows = (SALES_DATA[country] ?? []).filter((r) =>
-      selectedCity && selectedCity !== '' ? r.city === selectedCity : true,
-    )
+    const city = /city = '([^']+)'/.exec(interpolatedQuery)?.[1]
+    const rows = (SALES_DATA[country] ?? []).filter((r) => !city || r.city === city)
 
     if (interpolatedQuery.includes('DISTINCT country')) {
       return {

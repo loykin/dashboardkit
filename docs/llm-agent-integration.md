@@ -23,7 +23,7 @@ LLM이 dashboardkit JSON 스키마에 맞는 config를 생성하면, 채팅 화�
 
 - Zod 스키마 (`DashboardConfigSchema`, `PanelConfigSchema` 등) 존재
 - `engine.load(DashboardInput)` — 파싱된 객체를 받아 로드
-- `engine.patch(DashboardPatchInput)` — 런타임 업데이트
+- `engine.updateDashboard(DashboardPatchInput)`, `engine.updatePanel()` 등 — 런타임 업데이트
 - `DashboardGrid` — 패널 렌더링
 - 패널 플러그인 시스템 존재 (소비자가 직접 등록 필요)
 
@@ -198,7 +198,7 @@ function DashboardArtifact({ jsonData, engine }) {
 
 ## 관련 파일
 
-- `src/core/engine.ts` — `load()`, `patch()` 구현 위치
+- `src/core/engine.ts` — `load()`, `updateDashboard()`, `updatePanel()` 구현 위치
 - `src/schema/types.ts` — Zod 스키마 정의
 - `src/panels/DashboardGrid.tsx` — 렌더링 컴포넌트
 - `src/plugins/index.ts` — 플러그인 레지스트리

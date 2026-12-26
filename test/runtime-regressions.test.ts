@@ -7,6 +7,7 @@ import {
   interpolateVariables,
   tableRowsToQueryResult,
 } from '@loykin/dashboardkit'
+import { createUrlQueryDashboardStateStore } from '@loykin/dashboardkit/url-state'
 import type {
   CreateDashboardEngineOptions,
   DashboardDatasourceAdapter,
@@ -539,4 +540,273 @@ test('dashboard permissions apply to annotation queries', async () => {
   engine.setAuthContext({ subject: { id: 'a', roles: ['admin'] } })
   assert.equal((await engine.queryAnnotations()).length, 2)
   assert.deepEqual(queried, ['open', 'secret'])
+})
+
+// ─── 12. One run per panel ────────────────────────────────────────────────────
+
+type StreamHandlers = { push: (r: QueryResult) => void; fail: (e: Error) => void }
+
+test('a stream cannot write to its panel after the panel is removed or replaced', async () => {
+  const streams: StreamHandlers[] = []
+  const { engine } = setup({
+    subscribe(_request, _context, push, fail) {
+      streams.push({ push, fail })
+      return () => {}
+    },
+  })
+  engine.load(dashboard({ panels: [panel('p')] }))
+  await settle()
+  streams[0]!.push(result())
+  assert.ok(engine.getPanel('p')?.data)
+
+  await engine.refreshPanel('p')
+  streams[0]!.fail(new Error('from the old stream'))
+  assert.equal(engine.getPanel('p')?.error, null)
+
+  await engine.removePanel('p')
+  for (const stream of streams) {
+    stream.push(result())
+    stream.fail(new Error('late'))
+  }
+  assert.equal(engine.getPanel('p'), undefined)
+})
+
+test('a panel combines streamed and queried requests', async () => {
+  let push!: (r: QueryResult) => void
+  const { engine } = setup({
+    subscribe(request, _context, onData) {
+      if (request.id !== 'live') return null
+      push = onData
+      return () => {}
+    },
+  })
+  const request = { uid: 'ds', type: 'test', query: 'q' }
+  engine.load(dashboard({
+    panels: [panel('p', 'q', { dataRequests: [{ ...request, id: 'live' }, { ...request, id: 'once' }] })],
+  }))
+  await settle()
+  assert.equal(engine.getPanel('p')?.loading, true)
+
+  push(result())
+  const state = engine.getPanel('p')
+  assert.equal(state?.loading, false)
+  assert.equal(state?.streaming, true)
+  assert.deepEqual(state?.rawData?.map((r) => r.requestId), ['live', 'once'])
+})
+
+test('abortAll stops streams and loading the same config resumes them', async () => {
+  let active = 0
+  let started = 0
+  const { engine } = setup({
+    subscribe(_request, _context, push) {
+      active += 1
+      started += 1
+      push(result())
+      return () => { active -= 1 }
+    },
+  })
+  const config = dashboard({ panels: [panel('p')] })
+  engine.load(config)
+  await settle()
+  assert.equal(engine.getPanel('p')?.streaming, true)
+
+  engine.abortAll()
+  engine.abortAll()
+  assert.equal(active, 0)
+  assert.equal(engine.getPanel('p')?.streaming, false)
+
+  engine.load(config)
+  await settle()
+  assert.deepEqual([active, started], [1, 2])
+  engine.destroy()
+  assert.equal(active, 0)
+})
+
+test('a stale result is shown first and then replaced by a new one', async () => {
+  let value = 0
+  const { engine } = setup({
+    async query() {
+      value += 1
+      return tableRowsToQueryResult({ columns: [{ name: 'v' }], rows: [[value]] })
+    },
+  })
+  const request = { id: 'main', uid: 'ds', type: 'test', cacheTtlMs: 1, staleWhileRevalidate: true }
+  engine.load(dashboard({ panels: [panel('p', 'q', { dataRequests: [request] })] }))
+  await settle()
+  const shown: unknown[] = []
+  engine.subscribe((event) => { if (event.type === 'panel-data') shown.push(event.data) })
+  await engine.refreshAll()
+  await settle()
+  assert.equal(value, 2)
+  assert.equal(shown.length, 2)
+  assert.notDeepEqual(shown[0], shown[1])
+  assert.equal(engine.getPanel('p')?.loading, false)
+})
+
+test('a failed query leaves an error and the next refresh recovers', async () => {
+  let fail = true
+  const { engine } = setup({
+    async query() {
+      if (fail) throw new Error('down')
+      return result()
+    },
+  })
+  engine.load(dashboard({ panels: [panel('p')] }))
+  await settle()
+  assert.equal(engine.getPanel('p')?.error, 'down')
+  assert.equal(engine.getPanel('p')?.loading, false)
+
+  fail = false
+  await engine.refreshAll()
+  assert.equal(engine.getPanel('p')?.error, null)
+  assert.ok(engine.getPanel('p')?.data)
+})
+
+test('removing every request clears the panel data', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ panels: [panel('p')] }))
+  await settle()
+  assert.ok(engine.getPanel('p')?.data)
+
+  await engine.updatePanel('p', { dataRequests: [] })
+  assert.equal(engine.getPanel('p')?.data, null)
+  assert.equal(engine.getPanel('p')?.rawData, null)
+})
+
+test('changing the datetime variable queries each panel once', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({
+    variables: [{ name: 'time', type: 'datetime', defaultValue: 'now-1h|now' }],
+    panels: [panel('p', '$time')],
+  }))
+  await settle()
+  calls.length = 0
+  engine.setVariable('time', 'now-6h|now')
+  await settle()
+  assert.equal(calls.length, 1)
+})
+
+// ─── 13. Variable values have the shape their config declares ─────────────────
+
+function urlStore(search = '') {
+  let current = search
+  const store = createUrlQueryDashboardStateStore({
+    adapter: { getSearch: () => current, setSearch: (next) => { current = next } },
+  })
+  return { store, search: () => current }
+}
+
+const multi: VariableInput = { name: 'm', type: 'custom', multi: true, options: { values: 'a,b,c' } }
+
+test('multi variables stay arrays through a URL store', async () => {
+  const { store } = urlStore('?var-m=b')
+  const { engine, calls } = setup({}, { stateStore: store })
+  engine.load(dashboard({ variables: [multi], panels: [panel('p', '$m')] }))
+  await settle()
+  assert.deepEqual(engine.getVariable('m')?.value, ['b'])
+  assert.deepEqual(calls.at(-1)?.variables['m'], ['b'])
+
+  const changes: string[] = []
+  engine.subscribe((event) => { if (event.type === 'variable-changed') changes.push(event.name) })
+  await engine.refreshVariables()
+  assert.deepEqual(changes, [])
+})
+
+test('clearing a multi variable survives a URL store', async () => {
+  const { store, search } = urlStore('?var-m=b')
+  const { engine, calls } = setup({}, { stateStore: store })
+  engine.load(dashboard({ variables: [{ ...multi, defaultValue: ['a'] }], panels: [panel('p', '$m')] }))
+  await settle()
+  engine.setVariable('m', [])
+  await settle()
+  assert.equal(search().includes('var-m='), true)
+  assert.deepEqual(engine.getVariable('m')?.value, [])
+  assert.deepEqual(calls.at(-1)?.variables['m'], [])
+})
+
+// ─── 14. One time range for every query ───────────────────────────────────────
+
+test('variable queries receive the same resolved time range as panels', async () => {
+  const ranges: DashboardDatasourceContext['timeRange'][] = []
+  const { engine } = setup({
+    async validateRequest(_request, context) { ranges.push(context.timeRange) },
+    async metricFindQuery(_request, context) {
+      ranges.push(context.timeRange)
+      return options('x')
+    },
+  })
+  engine.load(dashboard({
+    timeRange: { from: 'now-1h', to: 'now' },
+    variables: [
+      { name: 'time', type: 'datetime', defaultValue: 'now-6h|now' },
+      queryVariable('host', 'hosts'),
+    ],
+  }))
+  await settle()
+  assert.equal(ranges.length, 2)
+  for (const range of ranges) {
+    assert.deepEqual(range?.raw, { from: 'now-6h', to: 'now' })
+    assert.equal(Date.parse(range!.to) - Date.parse(range!.from), 6 * 3_600_000)
+  }
+})
+
+// ─── 15. A default is a choice, not the list of choices ───────────────────────
+
+test('refresh and interval variables with a default still offer the standard choices', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({
+    variables: [
+      { name: 'refresh', type: 'refresh', defaultValue: '30s' },
+      { name: 'step', type: 'interval', defaultValue: '2m' },
+      { name: 'limited', type: 'interval', options: { values: '1h,1d' }, defaultValue: '1d' },
+    ],
+  }))
+  await settle()
+  const values = (name: string) => engine.getVariable(name)?.options.map((o) => o.value)
+  assert.equal(engine.getVariable('refresh')?.value, '30s')
+  assert.deepEqual(values('refresh'), ['', '5s', '10s', '30s', '1m', '5m', '15m', '1h'])
+  assert.equal(engine.getVariable('step')?.value, '2m')
+  assert.deepEqual(values('step'), ['2m', '1m', '5m', '15m', '1h', '6h', '1d'])
+  assert.deepEqual(values('limited'), ['1h', '1d'])
+})
+
+// ─── 16. Auto refresh follows the engine ──────────────────────────────────────
+
+test('auto refresh starts when the dashboard is loaded after start()', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { engine } = setup()
+  const addon = createAutoRefreshAddon(engine)
+  addon.start()
+  engine.load(dashboard({ refresh: '5s' }))
+  assert.equal(addon.isRunning(), true)
+  addon.stop()
+})
+
+test('auto refresh runs at any interval a refresh variable accepts', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ variables: [{ name: 'refresh', type: 'refresh' }] }))
+  await settle()
+  const addon = createAutoRefreshAddon(engine)
+  addon.start()
+  engine.setVariable('refresh', '2m')
+  await settle()
+  assert.equal(engine.getRefresh(), '2m')
+  assert.equal(addon.isRunning(), true)
+  addon.stop()
+})
+
+// ─── 17. Cross-filter selections ──────────────────────────────────────────────
+
+test('dropping selections by load() or removePanel() notifies subscribers', async () => {
+  const { engine } = setup()
+  const cleared: string[] = []
+  engine.subscribe((event) => {
+    if (event.type === 'panel-selection-changed' && event.selection === null) cleared.push(event.panelId)
+  })
+  engine.load(dashboard({ panels: [panel('a'), panel('b')] }))
+  engine.setPanelQueryScope('a', { x: '1' })
+  await engine.removePanel('a')
+  engine.setPanelQueryScope('b', { x: '1' })
+  engine.load(dashboard())
+  assert.deepEqual(cleared, ['a', 'b'])
 })

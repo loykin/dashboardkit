@@ -425,7 +425,7 @@ Built-in types:
 | `constant` | Fixed hidden value |
 | `interval` | Time interval picker (`1m`, `5m`, `1h`, …) |
 | `datetime` | Time range encoded as `from\|to`, e.g. `now-6h\|now`. Overrides the dashboard time range |
-| `refresh` | Auto-refresh interval. Accepts any duration unless `options.values` lists the choices |
+| `refresh` | Auto-refresh interval. Accepts any interval in `s`, `m` or `h` up to `24h` unless `options.values` lists the choices |
 
 Custom variable types can be added with `defineVariableType()`:
 
@@ -502,6 +502,7 @@ cf.getPanelSelections() // → Record<panelId, Record<dimension, value>>
 `setPanelSelection` writes a query scope to the target panel via
 `engine.setPanelQueryScope()`, then invalidates the cache and refreshes all
 panels. The scope values are merged into `variables` when querying other panels.
+The panel that made the selection keeps showing all of its data.
 
 ### Editor
 

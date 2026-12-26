@@ -15,8 +15,9 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 - **Don't** suppress state store events across an `await`. User changes made in that window would be
   lost.
 
-- **Do** publish variables with `publishVariables()`. The state store owns the value, and the copy in the
-  variable engine can be older.
+- **Don't** store a variable value anywhere but the state store. `varEngine.getState()` reads it from there.
+- **Do** compare and emit values through `varEngine.normalizeValue()`. A URL store cannot tell `"a"` from
+  `["a"]`, so a raw value may not have the shape the config declares.
 - **Do** validate input completely before changing state: `DashboardConfigSchema.parse()`, then
   `varEngine.validate()`. A rejected `load()` or edit leaves the engine as it was.
 
@@ -28,18 +29,22 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 |---|---|
 | Anything that belongs to the loaded dashboard | `const isCurrentLoad = trackLoad()` before, `isCurrentLoad()` after |
 | Resolving one variable | `isLatest()` in `resolveOne()` |
-| A panel query | `assertCurrentPanelRequest(panelId, controller)` |
+| A panel query or stream | `isCurrentRun(panelId, run)` or `assertCurrentRun(panelId, run)` |
 
 - **Do** read the state again after the `await`. A snapshot taken before it is outdated.
 
-## Panel requests
+## Panel runs
 
-- **Do** cancel with `cancelPanel()` or `abortPanelRequests()`, and follow with `markPanelsIdle()` unless
-  a new query starts. A cancelled request never reports back, so the panel would stay loading.
-- **Do** cancel a running request only when its result is obsolete. `panelDataConfigChanged()` decides
-  this for config changes. A layout change keeps requests and streams alive.
-- **Do** include every input that affects the result in the cache key (`cacheKey()`) and in the request
-  inputs in `executePanel()`.
+A `PanelRun` in `panelRuns` holds everything that belongs to one execution of a panel: its abort
+controller, inputs, status and stream subscriptions.
+
+- **Do** add per-execution state to `PanelRun`. A separate map keyed by panel id has to be cleaned up on
+  every path that replaces or removes a panel, and one is always missed.
+- **Do** end runs with `stopPanels()`. It aborts, unsubscribes and settles the loading state together.
+- **Do** stop a run only when its result is obsolete. `panelDataConfigChanged()` decides this for config
+  changes. A layout change keeps requests and streams alive.
+- **Do** include every input that affects the result in the cache key (`cacheKey()`) and in `inputs` in
+  `executePanel()`.
 
 ## Cache
 
@@ -51,4 +56,8 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 - **Do** decide with `acceptsValue` whether a type keeps a value outside its options. **Don't** test for
   type ids in the variable engine.
 - **Do** build `$__` builtins from the time range the request uses, including the `datetime` variable and
-  explicit ranges. `buildCtxBuiltins()` turns relative expressions into ISO timestamps.
+  explicit ranges.
+- **Do** resolve time ranges with `resolveTimeRange()`, so panels, variables and annotations receive the
+  same `from`, `to` and `raw`.
+- **Do** parse refresh intervals with `parseRefreshInterval()`. The `refresh` variable and the auto-refresh
+  addon have to accept the same values.

@@ -63,13 +63,13 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Do** pass `signal` to every request. The engine aborts superseded queries, and without the signal
   they keep running on the backend.
 - **Do** throw on failure. The message becomes the panel's `error`. An empty result reads as "no data".
-- **Do** use `timeRange.from` and `timeRange.to`, which are ISO 8601 in `query()`. The original
+- **Do** use `timeRange.from` and `timeRange.to`, which are ISO 8601 in every adapter method. The original
   expression (`now-6h`) is in `timeRange.raw`.
 - **Don't** build SQL with `interpolate()`. Variable values come from the URL and are untrusted. Send
   them as parameters and bind them on the backend.
 - **Don't** put credentials in `options` or in the config. The config is saved and shared.
 - **Do** return an unsubscribe function from `subscribe()`. When an adapter defines `subscribe` and
-  returns nothing for a request, the engine falls back to `query()`.
+  returns nothing for a request, the engine queries that request with `query()`. One panel can mix both.
 
 ## Panels
 

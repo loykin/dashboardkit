@@ -14,7 +14,7 @@ import type {
   VariableState,
   VariableTypePluginDef,
 } from '../schema'
-import { buildCtxBuiltins } from './variable-context'
+import { buildCtxBuiltins, resolveTimeRange } from './variable-context'
 import { createMissingDashboardDatasourceAdapter } from '../datasources'
 import type { DashboardDatasourceAdapter } from '../datasources'
 
@@ -32,7 +32,7 @@ export interface VariableEngineOptions {
     request: DataRequestConfig,
   ) => Promise<void>
   templateAdapter?: Pick<TemplateAdapter, 'parseRefs'>
-  /** Time range used for builtins. Defaults to the state store time range. */
+  /** Time range for queries and builtins. Defaults to the state store time range. */
   getTimeRange?: () => { from: string; to: string } | undefined
 }
 
@@ -46,6 +46,8 @@ export interface VariableEngine {
   refresh(isActive?: () => boolean): Promise<string[]>
   refreshOne(name: string): Promise<boolean>
   refreshDownstream(changedNames: string[], isActive?: () => boolean): Promise<string[]>
+  /** Gives a stored value the shape its config declares: an array for multi, else a string. */
+  normalizeValue(name: string, value: string | string[]): string | string[]
   getVariables(): Record<string, string | string[]>
   getBuiltins(timeRange?: { from: string; to: string }): Record<string, string>
   getState(): Record<string, VariableState>
@@ -58,7 +60,14 @@ export function defaultVariableValue(v: VariableConfig): string | string[] {
   return v.defaultValue ?? (v.multi ? [] : '')
 }
 
-function valuesEqual(
+// Stores such as the URL cannot tell "a" from ["a"], or "" from [].
+function normalizeVariableValue(v: VariableConfig, value: string | string[]): string | string[] {
+  if (!v.multi) return Array.isArray(value) ? (value[0] ?? '') : value
+  const values = Array.isArray(value) ? value : [value]
+  return values.length === 1 && values[0] === '' ? [] : values
+}
+
+export function valuesEqual(
   a: string | string[] | undefined,
   b: string | string[] | undefined,
 ): boolean {
@@ -149,7 +158,26 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
 
   const getTimeRange = options.getTimeRange ?? (() => options.stateStore.getSnapshot().timeRange)
 
-  const store: StoreApi<Record<string, VariableState>> = createStore<Record<string, VariableState>>(() => ({}))
+  // Values are not kept here. The state store owns them, see storedValue().
+  type ResolutionState = Omit<VariableState, 'value'>
+  const store: StoreApi<Record<string, ResolutionState>> = createStore<Record<string, ResolutionState>>(() => ({}))
+
+  function storedValue(vcfg: VariableConfig): string | string[] | undefined {
+    const value = options.stateStore.getSnapshot().variables[vcfg.name]
+    return value === undefined ? undefined : normalizeVariableValue(vcfg, value)
+  }
+
+  function datasourceContext() {
+    const cfg = options.getDashboardConfig()
+    const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
+    const timeRange = getTimeRange()
+    return {
+      variables: expandedVariables(),
+      ...(timeRange !== undefined ? { timeRange: resolveTimeRange(timeRange) } : {}),
+      authContext: options.getAuthContext(),
+      builtins: buildCtxBuiltins(timeRange, dashboard),
+    }
+  }
 
   // Dashboard variables take precedence over engine-scoped ones with the same name
   function planVariables(
@@ -175,11 +203,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   }
 
   function configuredVariables(): Record<string, string | string[]> {
-    const snapshot = options.stateStore.getSnapshot()
-    const names = new Set(variableConfigs.map((v) => v.name))
     const variables: Record<string, string | string[]> = {}
-    for (const [name, value] of Object.entries(snapshot.variables)) {
-      if (names.has(name)) variables[name] = value
+    for (const vcfg of variableConfigs) {
+      const value = storedValue(vcfg)
+      if (value !== undefined) variables[vcfg.name] = value
     }
     return variables
   }
@@ -244,16 +271,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     let changed = false
     try {
       const cfg = options.getDashboardConfig()
-      const snapshot = options.stateStore.getSnapshot()
       const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
 
       if (vcfg.dataRequest) {
-        await datasourceAdapter.validateRequest?.(vcfg.dataRequest, {
-          variables: expandedVariables(),
-          ...(snapshot.timeRange !== undefined ? { timeRange: snapshot.timeRange } : {}),
-          authContext: options.getAuthContext(),
-          builtins: buildCtxBuiltins(getTimeRange(), dashboard),
-        })
+        await datasourceAdapter.validateRequest?.(vcfg.dataRequest, datasourceContext())
         if (cfg) await options.authorizeVariableQuery?.(cfg, vcfg, vcfg.dataRequest)
         if (!isLatest()) return false
       }
@@ -264,12 +285,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
         dashboard,
         authContext: options.getAuthContext(),
         queryVariableOptions(request) {
-          return datasourceAdapter.metricFindQuery?.(request, {
-            variables: expandedVariables(),
-            ...(snapshot.timeRange !== undefined ? { timeRange: snapshot.timeRange } : {}),
-            authContext: options.getAuthContext(),
-            builtins: buildCtxBuiltins(getTimeRange(), dashboard),
-          }) ?? Promise.resolve([])
+          return datasourceAdapter.metricFindQuery?.(request, datasourceContext()) ?? Promise.resolve([])
         },
       }
 
@@ -286,25 +302,18 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
 
       // P1-2: choose valid value from resolved options
       // (re-read the state: the user may have selected a value in the meantime)
-      const cur = options.stateStore.getSnapshot().variables[name]
+      const cur = storedValue(vcfg)
       const newValue = selectValue(vcfg, vtDef, cur, resolvedOptions)
-
-      store.setState((s) => ({
-        ...s,
-        [name]: {
-          ...s[name]!,
-          options: resolvedOptions,
-          value: newValue,
-          loading: false,
-          error: null,
-          status: 'success',
-        },
-      }))
 
       if (!valuesEqual(cur, newValue)) {
         options.stateStore.setPatch({ variables: { [name]: newValue } })
         changed = true
       }
+
+      store.setState((s) => ({
+        ...s,
+        [name]: { ...s[name]!, options: resolvedOptions, loading: false, error: null, status: 'success' },
+      }))
     } catch (e) {
       if (!isLatest()) return false
       const error = e instanceof Error ? e.message : String(e)
@@ -336,13 +345,11 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       variableConfigs = configs
       sortedVarNames = order
 
-      const snapshot = options.stateStore.getSnapshot()
-      const initState: Record<string, VariableState> = {}
+      const initState: Record<string, ResolutionState> = {}
       for (const v of configs) {
         initState[v.name] = {
           name: v.name,
           type: v.type,
-          value: snapshot.variables[v.name] ?? defaultVariableValue(v),
           options: [],
           loading: false,
           error: null,
@@ -394,6 +401,11 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       return changed
     },
 
+    normalizeValue(name, value) {
+      const vcfg = variableConfigs.find((v) => v.name === name)
+      return vcfg ? normalizeVariableValue(vcfg, value) : value
+    },
+
     getVariables() {
       return expandedVariables()
     },
@@ -405,7 +417,13 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     },
 
     getState() {
-      return store.getState()
+      const state = store.getState()
+      return Object.fromEntries(
+        variableConfigs.map((v) => [
+          v.name,
+          { ...state[v.name]!, value: storedValue(v) ?? normalizeVariableValue(v, defaultVariableValue(v)) },
+        ]),
+      )
     },
 
     getVariableReadiness(names) {

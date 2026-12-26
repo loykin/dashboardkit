@@ -1,3 +1,4 @@
+import { parseRefreshInterval } from '../query/refresh-interval'
 import { defineVariableType } from '../schema'
 import type { VariableConfig, VariableOption } from '../schema'
 
@@ -23,6 +24,15 @@ function valuesFromUnknown(value: unknown): VariableOption[] {
       .map((v) => ({ label: v, value: v }))
   }
   return []
+}
+
+// Choices for types with a standard list: options.values replaces the list, and a
+// default outside the list is added to it.
+function choicesOrStandard(config: VariableConfig, standard: string[]): VariableOption[] {
+  const explicit = valuesFromUnknown(config.options['values'])
+  if (explicit.length > 0) return explicit
+  const added = valuesFromUnknown(config.defaultValue).filter((o) => !standard.includes(o.value))
+  return [...added, ...standard.map((value) => ({ label: value || 'Off', value }))]
 }
 
 // An empty value is ambiguous: with a default it means the user cleared the
@@ -64,11 +74,8 @@ export const intervalVariableType = defineVariableType({
   id: 'interval',
   name: 'Interval',
   optionsSchema: {},
-  async resolve(config, options) {
-    const record = options as Record<string, unknown>
-    const values = valuesFromUnknown(record['values'] ?? config.defaultValue)
-    if (values.length > 0) return values
-    return ['1m', '5m', '15m', '1h', '6h', '1d'].map((v) => ({ label: v, value: v }))
+  async resolve(config) {
+    return choicesOrStandard(config, ['1m', '5m', '15m', '1h', '6h', '1d'])
   },
 })
 
@@ -113,12 +120,9 @@ export const refreshVariableType = defineVariableType({
   // An explicit options.values list restricts the choices to that list.
   acceptsValue: (value, config) =>
     config.options['values'] === undefined &&
-    (/^\d+(ms|s|m|h|d)$/.test(value) || isDeliberatelyEmpty(value, config)),
-  async resolve(config, options) {
-    const record = options as Record<string, unknown>
-    const values = valuesFromUnknown(record['values'] ?? config.defaultValue)
-    if (values.length > 0) return values
-    return ['', '5s', '10s', '30s', '1m', '5m', '15m', '1h'].map((v) => ({ label: v || 'Off', value: v }))
+    (parseRefreshInterval(value) !== null || isDeliberatelyEmpty(value, config)),
+  async resolve(config) {
+    return choicesOrStandard(config, ['', '5s', '10s', '30s', '1m', '5m', '15m', '1h'])
   },
 })
 
