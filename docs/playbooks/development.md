@@ -28,8 +28,9 @@ The playground resolves the library from `src/`. The tests import the package by
 
 ## Dependencies
 
-- `typescript` stays below 6.1. `typescript-eslint` and the declaration build in `tsup` need the
-  compiler API, which TypeScript 7 does not include. The sources type-check with TypeScript 7.
+- `tsc` is TypeScript 7, installed as `typescript-native`. The name `typescript` is an alias of
+  `@typescript/typescript6`, because `typescript-eslint` and the declaration build in `tsup` load the
+  compiler API from it. **Don't** point `typescript` at version 7 until both support it.
 - `@types/node` follows the Node version in `.github/workflows/`.
 - `react-grid-layout` is a peer with the range `^2.2.3 || ^3.0.0`. `src/styles.css` carries a copy of its
   stylesheet with `--dk-*` variables. **Do** compare the two when upgrading it.
