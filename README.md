@@ -227,9 +227,8 @@ engine.load(saved, { statePolicy: 'preserve' }) // keeps variable selections
 
 | Value | Behaviour |
 |---|---|
-| `'preserve'` | Keep current variable values and time range |
-| `'replace-dashboard-variables'` | Reset variable values from config defaults |
-| _(omitted)_ | Reset all input state |
+| `'preserve'` (default) | Keep current variable values, time range, and refresh interval; fill in missing ones from the config |
+| `'replace-dashboard-variables'` | Reset variable values to the config defaults |
 
 ## Datasource Adapter
 
@@ -295,6 +294,20 @@ interface DashboardDatasourceContext {
   requestId?: string
 }
 ```
+
+### Caching
+
+Results are cached per panel, request, variables, time range, and user. Set
+`cacheTtlMs` on the adapter or on a data request to choose how long a result is
+reused.
+
+| | No `cacheTtlMs` | With `cacheTtlMs` |
+|---|---|---|
+| `refreshAll()`, auto refresh | Queries again | Uses the cache until the TTL expires |
+| `refreshPanel(id)` | Queries again | Queries again |
+
+With `staleWhileRevalidate: true`, an expired result is shown while the new one
+loads. `invalidateCache(panelIds?)` drops cached results regardless of TTL.
 
 For multi-datasource routing, implement the dispatch yourself:
 
@@ -406,13 +419,13 @@ Built-in types:
 
 | `type` | Description |
 |---|---|
-| `query` | Calls `datasource.variable.metricFindQuery(query, ctx)` and populates options from the result |
+| `query` | Calls `metricFindQuery(request, context)` on the datasource adapter and populates options from the result |
 | `custom` | Static values. `options.values` accepts a comma-separated string (`'KR,US,JP'`), a string array (`['KR', 'US', 'JP']`), or `{ label, value }[]` |
-| `textbox` | Free-text input with `defaultValue` |
+| `textbox` | Free-text input with `defaultValue`. Keeps any value the user enters |
 | `constant` | Fixed hidden value |
 | `interval` | Time interval picker (`1m`, `5m`, `1h`, …) |
-| `datetime` | Time range via `from`/`to` builtins |
-| `refresh` | Auto-refresh interval |
+| `datetime` | Time range encoded as `from\|to`, e.g. `now-6h\|now`. Overrides the dashboard time range |
+| `refresh` | Auto-refresh interval. Accepts any duration unless `options.values` lists the choices |
 
 Custom variable types can be added with `defineVariableType()`:
 
@@ -431,6 +444,20 @@ const myType = defineVariableType<{ endpoint: string }>({
 
 const engine = createDashboardEngine({
   variableTypes: [...builtinVariableTypes, myType],
+})
+```
+
+After each resolution, a value that is not among the resolved options is
+replaced by the default or the first option. A type for free-form input keeps
+such values with `acceptsValue`:
+
+```ts
+const emailType = defineVariableType({
+  id: 'email',
+  name: 'Email',
+  optionsSchema: {},
+  async resolve() { return [] },
+  acceptsValue: (value) => value.includes('@'),
 })
 ```
 
@@ -606,7 +633,11 @@ const draft = usePanelDraftEditor(engine, panelId)
 engine.subscribe((event) => {
   switch (event.type) {
     case 'config-changed':      // dashboard config was mutated
-    case 'panel-data-changed':  // a panel finished loading
+    case 'panel-loading':       // a panel query started
+    case 'panel-data':          // a panel received data
+    case 'panel-error':         // a panel query failed
+    case 'time-range-changed':
+    case 'refresh-changed':
     case 'variable-changed':    // a variable value or options changed
     case 'panel-selection-changed': // cross-filter selection changed
     case 'authorization-denied':    // a query was blocked by the authorize hook
@@ -631,8 +662,8 @@ engine.getPanelInstances()                        // runtime-expanded instances
 engine.getPanelInstance(instanceId)
 engine.getPanelDependencies(panelId)              // which variables a panel depends on
 engine.getPanelReadiness(panelId)
-engine.refreshPanel(panelId)
-engine.refreshAll()
+engine.refreshPanel(panelId)                      // always queries again
+engine.refreshAll()                               // respects cacheTtlMs
 engine.validatePanelOptions(type, options)
 
 // Variables
@@ -765,10 +796,9 @@ const joined = applyTransforms(results, [
 const engine = createDashboardEngine({
   authContext: { subject: { id: 'user-1', roles: ['viewer'] } },
   authorize(request) {
-    // request.action: 'datasource:query' | 'variable:query' | 'annotation:query'
-    // request.resourceId: datasource uid
-    // request.context: { panelId?, variableName?, dashboardId }
-    if (request.action === 'datasource:query' && request.resourceId === 'admin-only') {
+    // request.action: 'panel:query' | 'variable:query' | 'annotation:query' | 'datasource:query'
+    // request.datasourceUid, request.dashboard, request.panel?, request.variable?, request.annotation?
+    if (request.action === 'datasource:query' && request.datasourceUid === 'admin-only') {
       return { allowed: false, reason: 'Viewers cannot query admin datasource' }
     }
     return true
@@ -778,6 +808,10 @@ const engine = createDashboardEngine({
 // Update auth context at runtime (e.g. after login)
 engine.setAuthContext({ subject: { id: 'user-2', roles: ['admin'] } })
 ```
+
+`authorize` runs before panel, variable, annotation, and preview queries. A denied
+annotation query returns no annotations and emits `authorization-denied`. The check runs in the browser, so the backend must enforce
+the same permissions.
 
 ## Engine Lifecycle
 
@@ -789,6 +823,9 @@ requests when navigating away, and destroy when the engine is no longer needed.
 useEffect(() => () => engine.abortAll(), [engine])   // layout-level effect
 useEffect(() => () => engine.destroy(),  [engine])   // app-level effect
 ```
+
+Loading the same config object again after `abortAll()` queries only the panels
+that were interrupted.
 
 ## Dashboard Config Schema
 
@@ -836,6 +873,9 @@ Navigate using the sidebar. Key sections:
 - **URL State** — URL-backed dashboard state store
 
 ## Development
+
+Contributor docs start at [AGENTS.md](AGENTS.md). Applications that install the
+package follow the [consumer guide](docs/consumer-guide.md).
 
 ```bash
 pnpm type-check

@@ -9,7 +9,7 @@
     "esModuleInterop": true,
     "isolatedModules": true,
     "jsx": "react-jsx",
-    "baseUrl": ".",
+    "types": ["node", "vite/client"],
     "paths": {
       "@/*": ["./src/*"],
       "@loykin/dashboardkit": ["../src/index.ts"],

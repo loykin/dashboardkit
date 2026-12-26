@@ -1,0 +1,542 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  createAutoRefreshAddon,
+  createDashboardEngine,
+  createMemoryDashboardStateStore,
+  interpolateVariables,
+  tableRowsToQueryResult,
+} from '@loykin/dashboardkit'
+import type {
+  CreateDashboardEngineOptions,
+  DashboardDatasourceAdapter,
+  DashboardDatasourceContext,
+  DashboardInput,
+  PanelInput,
+  QueryResult,
+  VariableInput,
+  VariableOption,
+} from '@loykin/dashboardkit'
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 5))
+const result = (): QueryResult => tableRowsToQueryResult({ columns: [{ name: 'v' }], rows: [[1]] })
+const options = (...values: string[]): VariableOption[] => values.map((value) => ({ label: value, value }))
+
+function panel(id: string, query = 'static', extra: Partial<PanelInput> = {}): PanelInput {
+  return {
+    id,
+    type: 'table',
+    gridPos: { x: 0, y: 0, w: 6, h: 4 },
+    dataRequests: [{ id: 'main', uid: 'ds', type: 'test', query }],
+    ...extra,
+  }
+}
+
+function dashboard(patch: Partial<DashboardInput> = {}): DashboardInput {
+  return { schemaVersion: 1, id: 'd', title: 'D', panels: [], ...patch }
+}
+
+function queryVariable(name: string, query: string): VariableInput {
+  return { name, type: 'query', dataRequest: { uid: 'ds', type: 'test', query } }
+}
+
+function setup(
+  adapter: Partial<DashboardDatasourceAdapter> = {},
+  engineOptions: CreateDashboardEngineOptions = {},
+) {
+  const calls: DashboardDatasourceContext[] = []
+  const engine = createDashboardEngine({
+    datasourceAdapter: {
+      async query(_request, context) {
+        calls.push(context)
+        return result()
+      },
+      ...adapter,
+    },
+    ...engineOptions,
+  })
+  return { engine, calls }
+}
+
+// ─── 1. Refresh must reach the datasource ─────────────────────────────────────
+
+test('refreshAll re-queries panels that have no cache TTL', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({ panels: [panel('a')] }))
+  await settle()
+  assert.equal(calls.length, 1)
+
+  await engine.refreshAll()
+  await engine.refreshAll()
+  assert.equal(calls.length, 3)
+})
+
+test('refreshAll still serves cached results within an explicit TTL', async () => {
+  const { engine, calls } = setup({ cacheTtlMs: 60_000 })
+  engine.load(dashboard({ panels: [panel('a')] }))
+  await settle()
+
+  await engine.refreshAll()
+  assert.equal(calls.length, 1)
+})
+
+test('auto refresh re-queries the datasource on every tick', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const flush = async () => { for (let i = 0; i < 50; i += 1) await Promise.resolve() }
+  const { engine, calls } = setup()
+  engine.load(dashboard({ refresh: '5s', panels: [panel('a')] }))
+  await flush()
+  const autoRefresh = createAutoRefreshAddon(engine)
+  autoRefresh.start()
+
+  for (let i = 0; i < 2; i += 1) {
+    t.mock.timers.tick(5_000)
+    await flush()
+  }
+  autoRefresh.stop()
+  assert.equal(calls.length, 3)
+})
+
+// ─── 2. Layout changes must not cancel panel requests ─────────────────────────
+
+test('moving a panel while it is loading keeps its request alive', async () => {
+  const response = deferred<QueryResult>()
+  const { engine } = setup({ query: () => response.promise })
+  engine.load(dashboard({ panels: [panel('a')] }))
+  await settle()
+  assert.equal(engine.getPanel('a')?.loading, true)
+
+  await engine.updatePanel('a', { gridPos: { x: 0, y: 4, w: 6, h: 4 } }, { refresh: false, invalidateCache: false })
+  response.resolve(result())
+  await settle()
+
+  assert.equal(engine.getPanel('a')?.loading, false)
+  assert.ok(engine.getPanel('a')?.data)
+})
+
+test('moving a streaming panel keeps its subscription', async () => {
+  let unsubscribed = 0
+  const { engine } = setup({
+    subscribe(_request, _context, onData) {
+      onData(result())
+      return () => { unsubscribed += 1 }
+    },
+  })
+  engine.load(dashboard({ panels: [panel('a')] }))
+  await settle()
+
+  await engine.updatePanel('a', { gridPos: { x: 0, y: 4, w: 6, h: 4 } }, { refresh: false })
+  assert.equal(unsubscribed, 0)
+})
+
+test('changing the query with refresh: false cancels without leaving the panel loading', async () => {
+  const response = deferred<QueryResult>()
+  const { engine } = setup({ query: () => response.promise })
+  engine.load(dashboard({ panels: [panel('a')] }))
+  await settle()
+
+  await engine.updatePanel('a', { dataRequests: [{ uid: 'ds', type: 'test', query: 'other' }] }, { refresh: false })
+  assert.equal(engine.getPanel('a')?.loading, false)
+
+  response.resolve(result())
+  await settle()
+  assert.equal(engine.getPanel('a')?.data, null)
+})
+
+test('loading the same config after abortAll resumes only the interrupted panels', async () => {
+  const slow = deferred<QueryResult>()
+  const queried: string[] = []
+  let interrupted = false
+  const { engine } = setup({
+    query(_request, context) {
+      queried.push(context.panelId!)
+      return context.panelId === 'slow' && !interrupted ? slow.promise : Promise.resolve(result())
+    },
+  })
+  const config = dashboard({ panels: [panel('fast'), panel('slow')] })
+  engine.load(config)
+  await settle()
+
+  engine.abortAll()
+  interrupted = true
+  assert.equal(engine.getPanel('slow')?.loading, false)
+
+  engine.load(config)
+  await settle()
+  assert.ok(engine.getPanel('slow')?.data)
+  assert.deepEqual(queried, ['fast', 'slow', 'slow'])
+})
+
+// ─── 3. Free-form variables keep user input ───────────────────────────────────
+
+const freeForm: Array<[string, string, string]> = [
+  ['textbox', 'fallback', 'typed by user'],
+  ['datetime', 'now-1h|now', 'now-24h|now'],
+  ['refresh', '5s', '30s'],
+]
+
+for (const [type, defaultValue, value] of freeForm) {
+  test(`${type} variable keeps a restored value on load and refresh`, async () => {
+    const stateStore = createMemoryDashboardStateStore({ variables: { v: value } })
+    const { engine } = setup({}, { stateStore })
+    engine.load(dashboard({ variables: [{ name: 'v', type, defaultValue }] }))
+    await settle()
+    assert.equal(engine.getVariable('v')?.value, value)
+
+    await engine.refreshVariables()
+    assert.equal(stateStore.getSnapshot().variables['v'], value)
+  })
+}
+
+test('free-form variables keep a deliberately cleared value but reject malformed ones', async () => {
+  const stateStore = createMemoryDashboardStateStore({
+    variables: { text: '', every: '', range: 'garbage' },
+  })
+  const { engine } = setup({}, { stateStore })
+  engine.load(dashboard({
+    variables: [
+      { name: 'text', type: 'textbox', defaultValue: 'fallback' },
+      { name: 'every', type: 'refresh', defaultValue: '5s' },
+      { name: 'range', type: 'datetime', defaultValue: 'now-1h|now' },
+    ],
+  }))
+  await settle()
+  assert.deepEqual(stateStore.getSnapshot().variables, { text: '', every: '', range: 'now-1h|now' })
+})
+
+test('unset free-form variables fall back to the type default', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ variables: [{ name: 'range', type: 'datetime' }] }))
+  await settle()
+  assert.equal(engine.getVariable('range')?.value, 'now-1h|now')
+})
+
+test('refresh and constant variables stay within their configured values', async () => {
+  const stateStore = createMemoryDashboardStateStore({ variables: { every: '5s', fixed: 'tampered' } })
+  const { engine } = setup({}, { stateStore })
+  engine.load(dashboard({
+    variables: [
+      { name: 'every', type: 'refresh', options: { values: '1m,5m' } },
+      { name: 'fixed', type: 'constant', defaultValue: 'prod' },
+    ],
+  }))
+  await settle()
+  assert.deepEqual(stateStore.getSnapshot().variables, { every: '1m', fixed: 'prod' })
+})
+
+// ─── 4. Time builtins ─────────────────────────────────────────────────────────
+
+test('time builtins resolve relative time ranges', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({ panels: [panel('a')] })) // default range: now-6h → now
+  await settle()
+
+  const builtins = calls[0]!.builtins!
+  const span = Number(builtins['to']) - Number(builtins['from'])
+  assert.equal(span, 6 * 3_600_000)
+  assert.equal(new Date(builtins['fromISO']!).getTime(), Number(builtins['from']))
+  assert.equal(builtins['interval'], '44s')
+  assert.equal(builtins['intervalMs'], '44000')
+})
+
+test('time builtins follow the datetime variable', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({
+    variables: [{ name: 'range', type: 'datetime', defaultValue: 'now-1h|now' }],
+    panels: [panel('a')],
+  }))
+  await settle()
+
+  const builtins = calls[0]!.builtins!
+  assert.equal(Number(builtins['to']) - Number(builtins['from']), 3_600_000)
+})
+
+test('time builtins follow an explicit request time range', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard())
+  await engine.executeDataRequest(
+    { uid: 'ds', type: 'test', query: 'x' },
+    { timeRange: { from: '2026-01-01T00:00:00.000Z', to: '2026-01-02T00:00:00.000Z' } },
+  )
+  assert.equal(calls[0]!.builtins!['fromISO'], '2026-01-01T00:00:00.000Z')
+})
+
+// ─── 5. Late responses must not overwrite newer state ─────────────────────────
+
+test('switching dashboards discards variable responses from the previous one', async () => {
+  const slowA = deferred<VariableOption[]>()
+  const { engine, calls } = setup({
+    metricFindQuery: (request) => request.query === 'A' ? slowA.promise : Promise.resolve(options('b1')),
+  })
+  engine.load(dashboard({ id: 'A', variables: [queryVariable('v', 'A')], panels: [panel('p', '$v')] }))
+  await settle()
+  engine.load(dashboard({ id: 'B', variables: [queryVariable('v', 'B')], panels: [panel('p', '$v')] }))
+  await settle()
+  slowA.resolve(options('a1'))
+  await settle()
+
+  assert.equal(engine.getVariable('v')?.value, 'b1')
+  assert.deepEqual(engine.getVariable('v')?.options, options('b1'))
+  assert.deepEqual(calls.map((c) => [c.dashboardId, c.variables['v']]), [['B', 'b1']])
+})
+
+test('a dashboard waits for its own variables even if the previous one settles first', async () => {
+  const slowA = deferred<VariableOption[]>()
+  const slowB = deferred<VariableOption[]>()
+  const { engine, calls } = setup({
+    metricFindQuery: (request) => request.query === 'A' ? slowA.promise : slowB.promise,
+  })
+  engine.load(dashboard({ id: 'A', variables: [queryVariable('v', 'A')], panels: [panel('p', '$v')] }))
+  await settle()
+  engine.load(dashboard({ id: 'B', variables: [queryVariable('v', 'B')], panels: [panel('p', '$v')] }))
+  slowA.resolve(options('a1'))
+  await settle()
+  assert.equal(calls.length, 0)
+
+  slowB.resolve(options('b1'))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.variables['v']), ['b1'])
+})
+
+test('rapid variable changes keep the downstream result of the last change', async () => {
+  const pending = new Map<string, ReturnType<typeof deferred<VariableOption[]>>>()
+  const { engine, calls } = setup({
+    metricFindQuery(_request, context) {
+      const region = String(context.variables['region'])
+      if (region === '1') return Promise.resolve(options('city1'))
+      const response = deferred<VariableOption[]>()
+      pending.set(region, response)
+      return response.promise
+    },
+  })
+  engine.load(dashboard({
+    variables: [
+      { name: 'region', type: 'custom', options: { values: '1,2,3' } },
+      queryVariable('city', '$region'),
+    ],
+    panels: [panel('p', '$region $city')],
+  }))
+  await settle()
+
+  engine.setVariable('region', '2')
+  await settle()
+  engine.setVariable('region', '3')
+  await settle()
+  pending.get('3')!.resolve(options('city3'))
+  await settle()
+  pending.get('2')!.resolve(options('city2'))
+  await settle()
+
+  assert.equal(engine.getVariable('region')?.value, '3')
+  assert.equal(engine.getVariable('city')?.value, 'city3')
+  assert.deepEqual(calls.at(-1)!.variables, { region: '3', city: 'city3' })
+})
+
+test('changing an unrelated variable during a downstream refresh still refreshes its panels', async () => {
+  let blocked: ReturnType<typeof deferred<VariableOption[]>> | null = null
+  const { engine, calls } = setup({
+    metricFindQuery: () => blocked ? blocked.promise : Promise.resolve(options('city1')),
+  })
+  engine.load(dashboard({
+    variables: [
+      { name: 'region', type: 'custom', options: { values: '1,2' } },
+      { name: 'env', type: 'custom', options: { values: 'dev,prod' } },
+      queryVariable('city', '$region'),
+    ],
+    panels: [panel('p', '$env')],
+  }))
+  await settle()
+  calls.length = 0
+
+  blocked = deferred<VariableOption[]>()
+  engine.setVariable('region', '2')
+  await settle()
+  engine.setVariable('env', 'prod')
+  await settle()
+
+  assert.deepEqual(calls.map((c) => c.variables['env']), ['prod'])
+  blocked.resolve(options('city2'))
+  await settle()
+})
+
+test('a selection made while the variable is resolving is not overwritten', async () => {
+  let blocked: ReturnType<typeof deferred<VariableOption[]>> | null = null
+  const { engine } = setup({
+    metricFindQuery: () => blocked ? blocked.promise : Promise.resolve(options('a', 'b', 'c')),
+  })
+  engine.load(dashboard({ variables: [queryVariable('v', 'q')] }))
+  await settle()
+
+  blocked = deferred<VariableOption[]>()
+  const refreshing = engine.refreshVariable('v')
+  engine.setVariable('v', 'c')
+  blocked.resolve(options('b', 'c'))
+  await refreshing
+  await settle()
+  assert.equal(engine.getVariable('v')?.value, 'c')
+})
+
+test('a panel already in flight is re-queried when load settles different variables', async () => {
+  const slow = deferred<VariableOption[]>()
+  const { engine } = setup({
+    metricFindQuery: () => slow.promise,
+    async query(_request, context) {
+      return tableRowsToQueryResult({ columns: [{ name: 'v' }], rows: [[context.variables['v']]] })
+    },
+  })
+  engine.load(dashboard({ variables: [queryVariable('v', 'q')], panels: [panel('p', '$v')] }))
+  await settle()
+  void engine.refreshPanel('p') // e.g. the panel scrolls into view before variables settle
+  slow.resolve(options('ready'))
+  await settle()
+  assert.equal(engine.getPanel('p')?.rawData?.[0]?.frames[0]?.fields[0]?.values[0], 'ready')
+})
+
+// ─── 6. The state store owns variable values ──────────────────────────────────
+
+test('a variable keeps its new value when its dependents resolve to the same value', async () => {
+  const { engine } = setup({ metricFindQuery: async () => options('same') })
+  engine.load(dashboard({
+    variables: [
+      { name: 'region', type: 'custom', options: { values: '1,2' } },
+      queryVariable('city', '$region'),
+    ],
+  }))
+  await settle()
+
+  engine.setVariable('region', '2')
+  assert.equal(engine.getVariable('region')?.value, '2')
+  await settle()
+  assert.equal(engine.getVariable('region')?.value, '2')
+})
+
+// ─── 7. Interpolation ─────────────────────────────────────────────────────────
+
+test('interpolation does not substitute inside inserted values', () => {
+  assert.equal(interpolateVariables('$a|$b', { a: '1', b: '$a' }), '1|$a')
+  assert.equal(interpolateVariables('$b|$a', { a: '1', b: '$a' }), '$a|1')
+  assert.equal(interpolateVariables('$a $ab ${a} $a', { a: '$ab', ab: 'x' }), '$ab x $ab $ab')
+})
+
+// ─── 8–9. Rejected configs leave the engine unchanged ─────────────────────────
+
+test('loading the same invalid config throws every time and keeps the current dashboard', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ id: 'current' }))
+  const invalid = { ...dashboard(), id: '' }
+  assert.throws(() => engine.load(invalid))
+  assert.throws(() => engine.load(invalid))
+  assert.equal(engine.getConfig()?.id, 'current')
+})
+
+const cyclic: VariableInput[] = [queryVariable('a', '$b'), queryVariable('b', '$a')]
+const isCycleError = (error: unknown) => error instanceof Error && error.name === 'CircularDependencyError'
+
+test('loading circular variables throws every time and keeps the current dashboard', async () => {
+  const { engine, calls } = setup()
+  engine.load(dashboard({ id: 'current', panels: [panel('p')] }))
+  await settle()
+
+  const invalid = dashboard({ id: 'cyclic', variables: cyclic })
+  assert.throws(() => engine.load(invalid), isCycleError)
+  assert.throws(() => engine.load(invalid), isCycleError)
+  assert.equal(engine.getConfig()?.id, 'current')
+  assert.ok(engine.getPanel('p')?.data)
+  await engine.refreshAll()
+  assert.equal(calls.length, 2)
+})
+
+test('variable edits that create a cycle are rejected without changing the config', async () => {
+  const { engine } = setup({ metricFindQuery: async () => options('x') })
+  engine.load(dashboard({ variables: [queryVariable('a', '$b')] }))
+  await settle()
+  const before = engine.getConfig()
+
+  await assert.rejects(engine.addVariable(queryVariable('b', '$a')), isCycleError)
+  assert.equal(engine.getConfig(), before)
+
+  await engine.addVariable(queryVariable('b', 'static'))
+  const added = engine.getConfig()
+  await assert.rejects(engine.updateVariable('b', queryVariable('b', '$a')), isCycleError)
+  assert.equal(engine.getConfig(), added)
+
+  await assert.rejects(engine.registerVariable({ ...queryVariable('c', '$d') }).then(
+    () => engine.registerVariable(queryVariable('d', '$c')),
+  ), isCycleError)
+  assert.equal(engine.getVariable('d'), undefined)
+  await engine.updateVariable('b', { label: 'still editable' })
+})
+
+// ─── 10. Structured variable queries ──────────────────────────────────────────
+
+test('query variables pass non-string queries to the adapter', async () => {
+  const received: unknown[] = []
+  const { engine } = setup({
+    async metricFindQuery(request) {
+      received.push(request.query ?? request.options)
+      return options('x')
+    },
+  })
+  const request = { uid: 'ds', type: 'test' }
+  engine.load(dashboard({
+    variables: [
+      { name: 'object', type: 'query', dataRequest: { ...request, query: { field: 'host' } } },
+      { name: 'list', type: 'query', dataRequest: { ...request, query: ['a', 'b'] } },
+      { name: 'optionsOnly', type: 'query', dataRequest: { ...request, options: { field: 'host' } } },
+      { name: 'blank', type: 'query', dataRequest: { ...request, query: '' } },
+    ],
+  }))
+  await settle()
+  assert.deepEqual(received, [{ field: 'host' }, ['a', 'b'], { field: 'host' }])
+  assert.equal(engine.getVariable('object')?.value, 'x')
+})
+
+// ─── 11. Annotation authorization ─────────────────────────────────────────────
+
+function annotationSetup(engineOptions: CreateDashboardEngineOptions) {
+  const queried: string[] = []
+  const { engine } = setup({
+    async queryAnnotations(query) {
+      queried.push(query.id)
+      return [{ time: 1 }]
+    },
+  }, engineOptions)
+  const annotations = ['open', 'secret'].map((id) => ({ id, name: id, datasourceUid: id, query: 'q' }))
+  return { engine, queried, annotations }
+}
+
+test('annotation queries go through authorize', async () => {
+  const actions: string[] = []
+  const { engine, queried, annotations } = annotationSetup({
+    authorize(request) {
+      if (request.annotation) actions.push(request.action)
+      return request.datasourceUid !== 'secret'
+    },
+  })
+  const denied: string[] = []
+  engine.subscribe((event) => { if (event.type === 'authorization-denied') denied.push(event.resourceId) })
+  engine.load(dashboard({ annotations }))
+
+  const loaded = await engine.queryAnnotations()
+  assert.deepEqual(queried, ['open'])
+  assert.deepEqual(loaded.map((a) => a.source?.id), ['open'])
+  assert.deepEqual(denied, ['secret'])
+  assert.ok(actions.includes('annotation:query') && actions.includes('datasource:query'))
+})
+
+test('dashboard permissions apply to annotation queries', async () => {
+  const { engine, queried, annotations } = annotationSetup({ authContext: { subject: { id: 'u', roles: ['viewer'] } } })
+  engine.load(dashboard({ annotations, permissions: [{ action: 'annotation:query', roles: ['admin'] }] }))
+  assert.deepEqual(await engine.queryAnnotations(), [])
+  engine.setAuthContext({ subject: { id: 'a', roles: ['admin'] } })
+  assert.equal((await engine.queryAnnotations()).length, 2)
+  assert.deepEqual(queried, ['open', 'secret'])
+})

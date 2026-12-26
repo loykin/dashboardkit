@@ -79,6 +79,7 @@ export function createAuthorization(options: CreateAuthorizationOptions): Author
     const resourceId =
       request.panel?.id ??
       request.variable?.name ??
+      request.annotation?.id ??
       request.datasourceUid ??
       request.dashboard.id
     const reason = decision.reason ?? 'authorization denied'

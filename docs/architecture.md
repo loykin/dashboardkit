@@ -1,0 +1,59 @@
+# Architecture
+
+> Read this when: deciding where a change belongs, or before changing more than one folder under `src/`.
+
+## Modules
+
+| Module | Owns | Must not |
+|---|---|---|
+| `src/schema/` | Zod schemas, inferred types, plugin and engine contracts, option validation | Contain runtime behaviour |
+| `src/core/engine.ts` | Loaded config, panel state, panel queries, cache, events, public engine API | Import React |
+| `src/core/state.ts`, `src/adapters/url-state.ts` | `DashboardStateStore` implementations: memory and URL | Know about panels or config |
+| `src/core/authorization.ts` | Permission rules and the `authorize` hook | Run queries |
+| `src/core/auto-refresh.ts` | Refresh timer, on top of the public engine API | Reach into engine internals |
+| `src/variables/` | Variable types, option resolution, value selection, `$__` builtins | Query panels |
+| `src/query/` | `$name` parsing, `interpolate()`, dependency graph, time expressions | Keep state |
+| `src/panels/expansion.ts` | Runtime instances: repeat and row collapse | Change the saved config |
+| `src/transforms/` | Pure functions over `QueryResult[]` | Keep state |
+| `src/addons/` | Cross-filter, editor preview, layout, annotations | Use anything outside `CoreEngineAPI` |
+| `src/hooks/`, `src/panels/DashboardGrid.tsx` | React adapter | Be imported by the root entrypoint |
+| `packages/datasourcekit/` | Workspace package for datasource execution, used by the bridge tests | Know about dashboards |
+
+React adapters read the engine's internal store through `src/internal/store-access.ts`. Nothing else
+does.
+
+## State
+
+| State | Lives in | Written by |
+|---|---|---|
+| Dashboard config | Engine store | `load()` and the CRUD methods |
+| Variable values, time range, refresh | `DashboardStateStore` | Application, and the engine when it applies defaults or replaces an invalid value |
+| Variable options and status | Variable engine | Variable resolution |
+| Panel instances | Engine store, derived from config and variables | `syncPanelInstances()` |
+| Panel data | Engine store | `executePanel()` |
+| Cross-filter selections | Engine memory, never saved | `setPanelQueryScope()` |
+
+## Flow of a variable change
+
+```
+setVariable(name, value)
+  → stateStore.setPatch
+  → handleDashboardSnapshotChange     diff against the last snapshot
+      → varEngine.refreshDownstream   resolve dependents in graph order
+      → syncPanelInstances            repeat panels may change
+      → executePanel                  panels that reference a changed variable
+          → authorize → subscribe, or cache, or query → transform → panel state
+```
+
+`load()` resolves all variables first and queries the panels after that.
+
+## Entrypoints
+
+| Import | File |
+|---|---|
+| `@loykin/dashboardkit` | `src/index.ts` (no React) |
+| `/react` | `src/react.ts` |
+| `/url-state` | `src/adapters/url-state.ts` |
+| `/variables` | `src/variables-entrypoint.ts` |
+| `/addons` | `src/addons-entrypoint.ts` |
+| `/styles` | `src/styles.css` |

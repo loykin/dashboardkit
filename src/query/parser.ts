@@ -110,15 +110,13 @@ export interface InterpolateContext {
  */
 export function interpolate(template: string, ctx: InterpolateContext): string {
   const { tokens } = parseRefs(template)
-  let result = template
+  let result = ''
+  let cursor = 0
 
-  // Replace from the end so earlier indices are not disturbed
-  // tokens are in forward order, so process a reversed copy
-  const reversed = [...tokens].reverse()
-
-  for (const token of reversed) {
-    const idx = result.lastIndexOf(token.raw)
-    if (idx === -1) continue
+  // Tokens are in template order. Positions are looked up in the template, never in
+  // the output, so inserted values are not substituted again.
+  for (const token of tokens) {
+    const idx = template.indexOf(token.raw, cursor)
 
     let replacement: string
 
@@ -158,10 +156,11 @@ export function interpolate(template: string, ctx: InterpolateContext): string {
       }
     }
 
-    result = result.slice(0, idx) + replacement + result.slice(idx + token.raw.length)
+    result += template.slice(cursor, idx) + replacement
+    cursor = idx + token.raw.length
   }
 
-  return result
+  return result + template.slice(cursor)
 }
 
 export function interpolateVariables(

@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
+    "types": [],
     "declaration": true,
     "allowImportingTsExtensions": false,
     "declarationMap": true,
@@ -9,11 +10,11 @@
     "rootDir": "src",
     "outDir": "dist",
     "paths": {
-      "@loykin/dashboardkit": ["src/index.ts"],
-      "@loykin/dashboardkit/react": ["src/react.ts"],
-      "@loykin/dashboardkit/url-state": ["src/adapters/url-state.ts"],
-      "@loykin/dashboardkit/variables": ["src/variables-entrypoint.ts"],
-      "@loykin/dashboardkit/addons": ["src/addons-entrypoint.ts"]
+      "@loykin/dashboardkit": ["./src/index.ts"],
+      "@loykin/dashboardkit/react": ["./src/react.ts"],
+      "@loykin/dashboardkit/url-state": ["./src/adapters/url-state.ts"],
+      "@loykin/dashboardkit/variables": ["./src/variables-entrypoint.ts"],
+      "@loykin/dashboardkit/addons": ["./src/addons-entrypoint.ts"]
     }
   },
   "include": ["src"]

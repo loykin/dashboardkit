@@ -66,6 +66,12 @@ export interface VariableTypePluginDef<TOptions = Record<string, unknown>> {
     options: TOptions,
     ctx: VariableResolveContext,
   ) => Promise<VariableOption[]>
+
+  /**
+   * Keep a value that is not among the resolved options (free-form input).
+   * When omitted, a value outside the options is replaced by a valid one.
+   */
+  acceptsValue?: (value: string, config: import('./types').VariableConfig) => boolean
 }
 
 export function defineVariableType<TOptions = Record<string, unknown>>(

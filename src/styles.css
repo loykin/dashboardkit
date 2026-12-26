@@ -6,6 +6,8 @@
 .react-grid-item {
   transition: all 200ms ease;
   transition-property: left, top, width, height;
+  left: 0;
+  top: 0;
 }
 .react-grid-item img {
   pointer-events: none;
@@ -44,7 +46,9 @@
   opacity: 0;
   z-index: var(--dk-resize-handle-z-index, 10);
 }
-.react-grid-item:hover .react-resizable-handle {
+.react-grid-item:hover .react-resizable-handle,
+.react-grid-item .react-resizable-handle:focus,
+.react-grid-item .react-resizable-handle:focus-visible {
   opacity: 1;
 }
 .react-grid-item .react-resizable-handle::after {

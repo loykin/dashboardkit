@@ -32,17 +32,22 @@ export interface VariableEngineOptions {
     request: DataRequestConfig,
   ) => Promise<void>
   templateAdapter?: Pick<TemplateAdapter, 'parseRefs'>
+  /** Time range used for builtins. Defaults to the state store time range. */
+  getTimeRange?: () => { from: string; to: string } | undefined
 }
 
 export interface VariableEngine {
   registerType(def: VariableTypePluginDef): void
   registerEngineVariable(config: VariableConfig): void
+  /** Throws CircularDependencyError if these variables could not be loaded. Changes nothing. */
+  validate(variables: VariableConfig[], engineVariable?: VariableConfig): void
   load(variables: VariableConfig[]): void
-  refresh(): Promise<string[]>
+  /** `isActive` stops the remaining work once it returns false. */
+  refresh(isActive?: () => boolean): Promise<string[]>
   refreshOne(name: string): Promise<boolean>
-  refreshDownstream(changedNames: string[]): Promise<string[]>
+  refreshDownstream(changedNames: string[], isActive?: () => boolean): Promise<string[]>
   getVariables(): Record<string, string | string[]>
-  getBuiltins(): Record<string, string>
+  getBuiltins(timeRange?: { from: string; to: string }): Record<string, string>
   getState(): Record<string, VariableState>
   getVariableReadiness(names: readonly string[]): VariableReadiness
   subscribe(listener: () => void): () => void
@@ -138,7 +143,36 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   let variableConfigs: VariableConfig[] = []
   let engineScopedConfigs: VariableConfig[] = []
 
+  // Identifies the latest resolution per variable. load() clears it, so a response
+  // that arrives after a newer resolution or a config change is discarded.
+  const latestRuns = new Map<string, symbol>()
+
+  const getTimeRange = options.getTimeRange ?? (() => options.stateStore.getSnapshot().timeRange)
+
   const store: StoreApi<Record<string, VariableState>> = createStore<Record<string, VariableState>>(() => ({}))
+
+  // Dashboard variables take precedence over engine-scoped ones with the same name
+  function planVariables(
+    dashboardVars: VariableConfig[],
+    engineVars: VariableConfig[],
+  ): { configs: VariableConfig[]; order: string[] } {
+    const dashboardNames = new Set(dashboardVars.map((v) => v.name))
+    const configs = [...engineVars.filter((v) => !dashboardNames.has(v.name)), ...dashboardVars]
+    const order = buildVariableDAG(
+      configs.map((v) => ({
+        name: v.name,
+        ...(v.dataRequest ? { query: requestRefText(v.dataRequest) } : {}),
+      })),
+      { templateAdapter },
+    )
+    return { configs, order }
+  }
+
+  function withEngineVariable(cfg: VariableConfig): VariableConfig[] {
+    return engineScopedConfigs.some((v) => v.name === cfg.name)
+      ? engineScopedConfigs.map((v) => v.name === cfg.name ? cfg : v)
+      : [...engineScopedConfigs, cfg]
+  }
 
   function configuredVariables(): Record<string, string | string[]> {
     const snapshot = options.stateStore.getSnapshot()
@@ -178,6 +212,16 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     return result
   }
 
+  function selectValue(
+    vcfg: VariableConfig,
+    vtDef: VariableTypePluginDef,
+    current: string | string[] | undefined,
+    resolvedOptions: VariableOption[],
+  ): string | string[] {
+    if (!vcfg.multi && typeof current === 'string' && vtDef.acceptsValue?.(current, vcfg)) return current
+    return chooseVariableValue(vcfg, current, resolvedOptions)
+  }
+
   async function resolveOne(name: string): Promise<boolean> {
     const vcfg = variableConfigs.find((v) => v.name === name)
     if (!vcfg) return false
@@ -187,6 +231,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       console.warn(`[dashboardkit] Unknown variable type: ${vcfg.type}`)
       return false
     }
+
+    const run = Symbol(name)
+    latestRuns.set(name, run)
+    const isLatest = () => latestRuns.get(name) === run
 
     store.setState((s) => ({
       ...s,
@@ -204,13 +252,14 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
           variables: expandedVariables(),
           ...(snapshot.timeRange !== undefined ? { timeRange: snapshot.timeRange } : {}),
           authContext: options.getAuthContext(),
-          builtins: buildCtxBuiltins(snapshot.timeRange, dashboard),
+          builtins: buildCtxBuiltins(getTimeRange(), dashboard),
         })
         if (cfg) await options.authorizeVariableQuery?.(cfg, vcfg, vcfg.dataRequest)
+        if (!isLatest()) return false
       }
 
       const resolveCtx: VariableResolveContext = {
-        builtins: buildCtxBuiltins(snapshot.timeRange, dashboard),
+        builtins: buildCtxBuiltins(getTimeRange(), dashboard),
         variables: expandedVariables(),
         dashboard,
         authContext: options.getAuthContext(),
@@ -219,12 +268,13 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
             variables: expandedVariables(),
             ...(snapshot.timeRange !== undefined ? { timeRange: snapshot.timeRange } : {}),
             authContext: options.getAuthContext(),
-            builtins: buildCtxBuiltins(snapshot.timeRange, dashboard),
+            builtins: buildCtxBuiltins(getTimeRange(), dashboard),
           }) ?? Promise.resolve([])
         },
       }
 
       let resolvedOptions = await vtDef.resolve(vcfg, vcfg.options, resolveCtx)
+      if (!isLatest()) return false
 
       // P4-2: sort before injecting All
       resolvedOptions = sortOptions(resolvedOptions, vcfg.sort)
@@ -235,8 +285,9 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       }
 
       // P1-2: choose valid value from resolved options
-      const cur = snapshot.variables[name]
-      const newValue = chooseVariableValue(vcfg, cur, resolvedOptions)
+      // (re-read the state: the user may have selected a value in the meantime)
+      const cur = options.stateStore.getSnapshot().variables[name]
+      const newValue = selectValue(vcfg, vtDef, cur, resolvedOptions)
 
       store.setState((s) => ({
         ...s,
@@ -255,6 +306,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
         changed = true
       }
     } catch (e) {
+      if (!isLatest()) return false
       const error = e instanceof Error ? e.message : String(e)
       store.setState((s) => ({
         ...s,
@@ -271,32 +323,22 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     },
 
     registerEngineVariable(cfg) {
-      const existing = engineScopedConfigs.findIndex((v) => v.name === cfg.name)
-      if (existing >= 0) {
-        engineScopedConfigs = engineScopedConfigs.map((v, i) => i === existing ? cfg : v)
-      } else {
-        engineScopedConfigs = [...engineScopedConfigs, cfg]
-      }
+      engineScopedConfigs = withEngineVariable(cfg)
+    },
+
+    validate(dashboardVars, engineVariable) {
+      planVariables(dashboardVars, engineVariable ? withEngineVariable(engineVariable) : engineScopedConfigs)
     },
 
     load(dashboardVars) {
-      const dashboardNames = new Set(dashboardVars.map((v) => v.name))
-      const effective = [
-        ...engineScopedConfigs.filter((v) => !dashboardNames.has(v.name)),
-        ...dashboardVars,
-      ]
-      variableConfigs = effective
-      sortedVarNames = buildVariableDAG(
-        effective.map((v) => ({
-          name: v.name,
-          ...(v.dataRequest ? { query: requestRefText(v.dataRequest) } : {}),
-        })),
-        { templateAdapter },
-      )
+      const { configs, order } = planVariables(dashboardVars, engineScopedConfigs)
+      latestRuns.clear()
+      variableConfigs = configs
+      sortedVarNames = order
 
       const snapshot = options.stateStore.getSnapshot()
       const initState: Record<string, VariableState> = {}
-      for (const v of effective) {
+      for (const v of configs) {
         initState[v.name] = {
           name: v.name,
           type: v.type,
@@ -310,9 +352,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       store.setState(initState, true)
     },
 
-    async refresh() {
+    async refresh(isActive = () => true) {
       const changed: string[] = []
       for (const name of sortedVarNames) {
+        if (!isActive()) break
         if (await resolveOne(name)) changed.push(name)
       }
       return changed
@@ -323,7 +366,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     },
 
     // P0-2: transitive cascade using BFS over sorted variable order
-    async refreshDownstream(changedNames) {
+    async refreshDownstream(changedNames, isActive = () => true) {
       const queue = [...changedNames]
       const visited = new Set(changedNames)
       const changed: string[] = []
@@ -334,6 +377,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
         if (currentIndex === -1) continue
 
         for (const name of sortedVarNames.slice(currentIndex + 1)) {
+          if (!isActive()) return changed
           if (visited.has(name)) continue
           const vcfg = variableConfigs.find((v) => v.name === name)
           if (!requestRefs(vcfg?.dataRequest, templateAdapter).includes(current)) continue
@@ -354,10 +398,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       return expandedVariables()
     },
 
-    getBuiltins() {
+    getBuiltins(timeRange = getTimeRange()) {
       const cfg = options.getDashboardConfig()
       const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
-      return buildCtxBuiltins(options.stateStore.getSnapshot().timeRange, dashboard)
+      return buildCtxBuiltins(timeRange, dashboard)
     },
 
     getState() {

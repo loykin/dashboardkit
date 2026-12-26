@@ -42,3 +42,6 @@ playground/dist/
 # Test coverage
 coverage/
 
+
+# Working notes
+.working/

@@ -1,5 +1,5 @@
 import { defineVariableType } from '../schema'
-import type { VariableOption } from '../schema'
+import type { VariableConfig, VariableOption } from '../schema'
 
 function valuesFromUnknown(value: unknown): VariableOption[] {
   if (Array.isArray(value)) {
@@ -25,6 +25,12 @@ function valuesFromUnknown(value: unknown): VariableOption[] {
   return []
 }
 
+// An empty value is ambiguous: with a default it means the user cleared the
+// variable, without one it only means that nothing has been selected yet.
+function isDeliberatelyEmpty(value: string, config: VariableConfig): boolean {
+  return value === '' && config.defaultValue !== null
+}
+
 export const constantVariableType = defineVariableType({
   id: 'constant',
   name: 'Constant',
@@ -48,6 +54,7 @@ export const textboxVariableType = defineVariableType({
   id: 'textbox',
   name: 'Textbox',
   optionsSchema: {},
+  acceptsValue: (value, config) => value !== '' || isDeliberatelyEmpty(value, config),
   async resolve(config) {
     return valuesFromUnknown(config.defaultValue)
   },
@@ -71,7 +78,7 @@ export const queryVariableType = defineVariableType({
   optionsSchema: {},
   async resolve(config, _options, ctx) {
     const request = config.dataRequest
-    if (!request?.query || typeof request.query !== 'string') return []
+    if (!request || request.query === '') return []
 
     if (ctx.queryVariableOptions) return ctx.queryVariableOptions(request)
     return []
@@ -87,6 +94,7 @@ export const datetimeVariableType = defineVariableType({
   id: 'datetime',
   name: 'Date & Time Range',
   optionsSchema: {},
+  acceptsValue: (value) => /^[^|]+\|[^|]+$/.test(value),
   async resolve(config) {
     const val = String(config.defaultValue ?? 'now-1h|now')
     return [{ label: val, value: val }]
@@ -102,6 +110,10 @@ export const refreshVariableType = defineVariableType({
   id: 'refresh',
   name: 'Auto Refresh Interval',
   optionsSchema: {},
+  // An explicit options.values list restricts the choices to that list.
+  acceptsValue: (value, config) =>
+    config.options['values'] === undefined &&
+    (/^\d+(ms|s|m|h|d)$/.test(value) || isDeliberatelyEmpty(value, config)),
   async resolve(config, options) {
     const record = options as Record<string, unknown>
     const values = valuesFromUnknown(record['values'] ?? config.defaultValue)

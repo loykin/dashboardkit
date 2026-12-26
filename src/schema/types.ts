@@ -19,13 +19,13 @@ export const PermissionRuleSchema = z.object({
   groups: z.array(z.string()).optional(),
   subjects: z.array(z.string()).optional(),
   reason: z.string().optional(),
-  condition: z.record(z.unknown()).optional(),
+  condition: z.record(z.string(), z.unknown()).optional(),
 })
 
 const QueryDescriptorSchema = z.union([
   z.string(),
   z.array(z.string()),
-  z.record(z.unknown()),
+  z.record(z.string(), z.unknown()),
 ])
 
 // ─── Data Request ─────────────────────────────────────────────────────────────
@@ -37,7 +37,7 @@ export const DataRequestSchema = z
     uid: z.string().min(1),
     type: z.string().min(1),
     query: QueryDescriptorSchema.optional(),
-    options: z.record(z.unknown()).default({}),
+    options: z.record(z.string(), z.unknown()).default({}),
     hide: z.boolean().default(false),
     permissions: z.array(PermissionRuleSchema).default([]),
     cacheTtlMs: z.number().int().min(0).optional(),
@@ -69,7 +69,7 @@ export const VariableConfigSchema = z.object({
   sort: z.enum(['none', 'alphaAsc', 'alphaDesc', 'numericAsc', 'numericDesc']).default('none'),
   refreshOnTimeRangeChange: z.boolean().default(false),
   permissions: z.array(PermissionRuleSchema).default([]),
-  options: z.record(z.unknown()).default({}),
+  options: z.record(z.string(), z.unknown()).default({}),
 })
 
 // ─── Grid Position ───────────────────────────────────────────────────────────
@@ -150,7 +150,7 @@ export const PanelConfigSchema = z.object({
   transparent: z.boolean().default(false),
   links: z.array(PanelLinkSchema).default([]),
   permissions: z.array(PermissionRuleSchema).default([]),
-  options: z.record(z.unknown()).default({}),   // panel plugin-specific options
+  options: z.record(z.string(), z.unknown()).default({}),   // panel plugin-specific options
 })
 
 // ─── Refresh Interval ───────────────────────────────────────────────────────────
@@ -207,7 +207,7 @@ export const DashboardConfigSchema = z.object({
   const variableNames = dashboard.variables.map((variable) => variable.name)
   if (variableNames.length !== new Set(variableNames).size) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['variables'],
       message: 'variable names must be unique',
     })
@@ -216,7 +216,7 @@ export const DashboardConfigSchema = z.object({
   const panelIds = dashboard.panels.map((panel) => panel.id)
   if (panelIds.length !== new Set(panelIds).size) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       path: ['panels'],
       message: 'panel ids must be unique',
     })
@@ -226,7 +226,7 @@ export const DashboardConfigSchema = z.object({
     const requestIds = panel.dataRequests.map((request) => request.id)
     if (requestIds.length !== new Set(requestIds).size) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: 'custom',
         path: ['panels', panelIndex, 'dataRequests'],
         message: 'panel data request ids must be unique within each panel',
       })
@@ -325,6 +325,7 @@ export type PermissionAction =
   | 'variable:view'
   | 'variable:set'
   | 'variable:query'
+  | 'annotation:query'
   | 'datasource:query'
   | (string & {})
 
@@ -353,6 +354,7 @@ export interface AuthorizationRequest {
   panel?: PanelConfig
   dataRequest?: DataRequestConfig
   variable?: VariableConfig
+  annotation?: AnnotationQuery
   datasourceUid?: string
   permissions: PermissionRule[]
 }
