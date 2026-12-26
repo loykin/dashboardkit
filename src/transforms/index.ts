@@ -68,7 +68,7 @@ function resolveToken(token: string, row: unknown[], columns: ColDef[]): number 
 // Evaluates a simple binary arithmetic expression referencing column names.
 // Supports +, -, *, / with two operands: `errors / total`, `a + 100`
 function evalExpr(expr: string, row: unknown[], columns: ColDef[]): number | null {
-  const match = /^(.+?)\s*([+\-*/])\s*(.+)$/.exec(expr.trim())
+  const match = /^([^]+?)([+\-*/])([^]+)$/.exec(expr.trim())
   if (!match) return resolveToken(expr.trim(), row, columns)
   const [, leftStr, op, rightStr] = match
   const left = resolveToken(leftStr!.trim(), row, columns)

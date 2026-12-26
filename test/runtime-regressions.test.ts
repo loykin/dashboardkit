@@ -1,10 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  applyTransforms,
   createAutoRefreshAddon,
   createDashboardEngine,
   createMemoryDashboardStateStore,
   interpolateVariables,
+  parseRefs,
+  queryResultToTableRows,
   tableRowsToQueryResult,
 } from '@loykin/dashboardkit'
 import { createUrlQueryDashboardStateStore } from '@loykin/dashboardkit/url-state'
@@ -1362,4 +1365,40 @@ test('a panel refreshed while inactive uses a result within its TTL when it retu
   await settle()
   assert.equal(calls.length, 1)
   assert.ok(engine.getPanel('p')?.data)
+})
+
+// ─── 26. Parsing time is linear ───────────────────────────────────────────────
+
+// Backtracking over these inputs takes many seconds
+test('unclosed builtin function calls are parsed in linear time', () => {
+  const start = performance.now()
+  const { tokens, refs } = parseRefs('$__A(' + '$__A(('.repeat(100_000) + '$env')
+  assert.ok(performance.now() - start < 2_000)
+  assert.equal(tokens.length, 100_002)
+  assert.deepEqual(refs, ['env'])
+})
+
+test('a calculate expression with much whitespace is evaluated in linear time', () => {
+  const table = tableRowsToQueryResult({ columns: [{ name: 'a' }], rows: [[1]] })
+  const calculate = (expr: string) => {
+    const [output] = applyTransforms([table], [{ type: 'calculate', alias: 'x', expr }])
+    return queryResultToTableRows(output!).rows[0]?.[1]
+  }
+  const start = performance.now()
+  assert.equal(calculate(`a${' '.repeat(200_000)}b`), null)
+  assert.ok(performance.now() - start < 2_000)
+  assert.equal(calculate('  a  +  2 '), 3)
+  assert.equal(calculate('-1 * a'), -1)
+})
+
+test('template tokens keep their precedence', () => {
+  const template = '$__f(a, $x) ${y:csv} $__from $__my_var $__open($z'
+  assert.deepEqual(parseRefs(template).tokens.map((t) => [t.kind, t.raw]), [
+    ['builtin-func', '$__f(a, $x)'],
+    ['variable', '${y:csv}'],
+    ['builtin-var', '$__from'],
+    ['variable', '$__my_var'],
+    ['builtin-var', '$__open'],
+    ['variable', '$z'],
+  ])
 })

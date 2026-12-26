@@ -23,70 +23,49 @@ export interface ParseResult extends RefParseResult {
   tokens: TemplateToken[] // list of found tokens (in order)
 }
 
-// ─── Regular Expressions (in priority order) ────────────────────────────────────
-// Processing order: builtin-func → builtin-var → ${name:format} → $name
-// This order ensures $__name is not accidentally matched by the $name rule.
-const BUILTIN_FUNC_RE = /\$__([a-zA-Z][a-zA-Z0-9]*)\(([^)]*)\)/g
-const BUILTIN_VAR_RE = /\$__([a-zA-Z][a-zA-Z0-9]*)/g
-const VAR_BRACED_RE = /\$\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z]+))?}/g
-const VAR_PLAIN_RE = /\$([a-zA-Z_][a-zA-Z0-9_]*)/g
+// ─── Tokenizer ──────────────────────────────────────────────────────────────────
+
+// $name, ${name}, or ${name:format}
+const TOKEN_RE = /\$(?:([a-zA-Z_][a-zA-Z0-9_]*)|\{([a-zA-Z_][a-zA-Z0-9_]*)(?::([a-zA-Z]+))?})/g
+// A plain name of this form is a builtin. The first group is its name without "__".
+const BUILTIN_NAME_RE = /^__([a-zA-Z][a-zA-Z0-9]*)$/
 
 /**
  * Extract all tokens from a template string.
  * builtin-var / builtin-func are NOT included in refs (they are not DAG nodes).
  */
 export function parseRefs(template: string): ParseResult {
-  // Sort by position (index) to process all regex matches in a single pass
-  type RawMatch = { index: number; token: TemplateToken }
-  const matches: RawMatch[] = []
-
-  const collect = (re: RegExp, handler: (m: RegExpExecArray) => TemplateToken) => {
-    re.lastIndex = 0
-    let m: RegExpExecArray | null
-    while ((m = re.exec(template)) !== null) {
-      matches.push({ index: m.index, token: handler(m) })
-    }
-  }
-
-  collect(BUILTIN_FUNC_RE, (m) => ({
-    kind: 'builtin-func',
-    raw: m[0],
-    name: m[1],
-    args: m[2]
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
-  }))
-
-  collect(BUILTIN_VAR_RE, (m) => ({
-    kind: 'builtin-var',
-    raw: m[0],
-    name: m[1],
-  }))
-
-  collect(VAR_BRACED_RE, (m) => ({
-    kind: 'variable',
-    raw: m[0],
-    name: m[1],
-    format: m[2] ?? undefined,
-  }))
-
-  collect(VAR_PLAIN_RE, (m) => ({
-    kind: 'variable',
-    raw: m[0],
-    name: m[1],
-  }))
-
-  // Multiple regex patterns can match the same position.
-  // Keep the first match (highest priority) and skip overlapping spans.
-  matches.sort((a, b) => a.index - b.index || b.token.raw.length - a.token.raw.length)
-
   const tokens: TemplateToken[] = []
-  let covered = 0
-  for (const { index, token } of matches) {
-    if (index < covered) continue // already covered by a longer token
-    tokens.push(token)
-    covered = index + token.raw.length
+  const lastParen = template.lastIndexOf(')')
+  const re = new RegExp(TOKEN_RE)
+
+  // One pass over the template. Function arguments are found with indexOf() and then
+  // skipped, so that the time stays linear for any input.
+  let m: RegExpExecArray | null
+  while ((m = re.exec(template)) !== null) {
+    const [raw, plain, braced, format] = m
+    if (plain === undefined) {
+      tokens.push({ kind: 'variable', raw, name: braced!, format })
+      continue
+    }
+    const builtin = BUILTIN_NAME_RE.exec(plain)?.[1]
+    if (builtin === undefined) {
+      tokens.push({ kind: 'variable', raw, name: plain })
+      continue
+    }
+    const open = re.lastIndex
+    if (template[open] !== '(' || lastParen < open) {
+      tokens.push({ kind: 'builtin-var', raw, name: builtin })
+      continue
+    }
+    const close = template.indexOf(')', open)
+    re.lastIndex = close + 1
+    tokens.push({
+      kind: 'builtin-func',
+      raw: template.slice(m.index, close + 1),
+      name: builtin,
+      args: template.slice(open + 1, close).split(',').map((arg) => arg.trim()).filter(Boolean),
+    })
   }
 
   const refs = [...new Set(tokens.filter((t) => t.kind === 'variable').map((t) => t.name))]
