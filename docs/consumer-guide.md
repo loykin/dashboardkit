@@ -17,7 +17,7 @@ Reference this file from the application's own `AGENTS.md`
 | Panel rendering, panel chrome, editor UI, persistence | Application |
 
 Do not copy engine-owned state into `useState` or a global store. Two copies drift apart. Read it with
-the hooks from `@loykin/dashboardkit/react`.
+the hooks from `@loykin/dashboardkit/react`: `useDashboardConfig`, `usePanel`, `useVariable`.
 
 ## Setup
 
@@ -68,6 +68,9 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Don't** build SQL with `interpolate()`. Variable values come from the URL and are untrusted. Send
   them as parameters and bind them on the backend.
 - **Don't** put credentials in `options` or in the config. The config is saved and shared.
+- **Do** implement `metricFindQuery` if dashboards use `query` variables, and `queryAnnotations` if they use
+  annotations. Without them the variable has status `error`, and `annotation-error` is emitted.
+- **Do** expect several `metricFindQuery` calls at the same time. Independent variables load in parallel.
 - **Do** return an unsubscribe function from `subscribe()`. When an adapter defines `subscribe` and
   returns nothing for a request, the engine queries that request with `query()`. One panel can mix both.
 
@@ -89,6 +92,7 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Do** reference a variable as `$name` or `${name}` in the panel title, `dataRequests[].query`,
   `dataRequests[].options` or `options`. The engine reads dependencies from there, and a panel that
   does not reference a variable is not refreshed when it changes.
+- **Do** set a `defaultValue`. Every panel waits for a variable that has no value yet.
 - **Do** choose the type by how the value is constrained:
 
 | Value | Type |

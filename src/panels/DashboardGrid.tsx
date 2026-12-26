@@ -3,7 +3,7 @@ import GridLayout, { type LayoutItem } from 'react-grid-layout'
 import type { CoreEngineAPI } from '../schema'
 import type { FieldConfig, PanelConfig, PanelRuntimeInstance, QueryResult } from '../schema'
 import { usePanel } from '../hooks'
-import { getStore } from '../internal/store-access'
+import { useEngineState } from '../internal/use-engine-state'
 // CSS must be imported by the consumer (e.g. playground):
 // import 'react-grid-layout/css/styles.css'
 
@@ -53,21 +53,14 @@ export function DashboardGrid({
   className,
   style,
 }: DashboardGridProps) {
-  const store = getStore(engine)
-  const [storeState, setStoreState] = useState(() => store.getState())
-
-  useEffect(() => {
-    setStoreState(store.getState())
-    return store.subscribe((s) => setStoreState(s))
-  }, [store])
-
-  const { panelInstances, config } = storeState
+  // Subscribes to the whole state: children may read any of it from the engine
+  const { panelInstances, config } = useEngineState(engine, (s) => s)
   const cols = config?.layout?.cols ?? 24
   const rowHeight = config?.layout?.rowHeight ?? 30
 
   // Auto-measure container width
   const containerRef = useRef<HTMLDivElement>(null)
-  const [containerWidth, setContainerWidth] = React.useState(width ?? 1200)
+  const [containerWidth, setContainerWidth] = useState(width ?? 1200)
 
   useEffect(() => {
     if (width !== undefined) return

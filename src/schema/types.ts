@@ -542,6 +542,7 @@ export type EngineEvent =
   | { type: 'panel-loading'; panelId: string }
   | { type: 'panel-data'; panelId: string; data: unknown }
   | { type: 'panel-error'; panelId: string; error: string }
+  | { type: 'annotation-error'; annotationId: string; error: string }
   | { type: 'authorization-denied'; action: PermissionAction; resourceId: string; reason: string }
   | { type: 'time-range-changed'; range: { from: string; to: string } }
   | { type: 'refresh-changed'; refresh: string }

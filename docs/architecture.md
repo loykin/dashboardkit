@@ -19,8 +19,8 @@
 | `src/hooks/`, `src/panels/DashboardGrid.tsx` | React adapter | Be imported by the root entrypoint |
 | `packages/datasourcekit/` | Workspace package for datasource execution, used by the bridge tests | Know about dashboards |
 
-React adapters read the engine's internal store through `src/internal/store-access.ts`. Nothing else
-does.
+React adapters subscribe to the engine's internal store with `useEngineState()`
+(`src/internal/use-engine-state.ts`). Nothing else reads the store.
 
 ## State
 
@@ -40,13 +40,15 @@ does.
 setVariable(name, value)
   → stateStore.setPatch
   → handleDashboardSnapshotChange     diff against the last snapshot
-      → varEngine.refreshDownstream   resolve dependents in graph order
+      → varEngine.resolve             resolve dependents, in parallel where possible
       → syncPanelInstances            repeat panels may change
       → executePanel                  panels that reference a changed variable
           → authorize → subscribe, or cache, or query → transform → panel state
 ```
 
-`load()` resolves all variables first and queries the panels after that.
+`load()` and `refreshVariables()` run `refreshDashboard()`, which resolves variables in parallel and queries
+each panel once the variables it waits for are ready. The rules are in
+[README: Load Order](../README.md#load-order).
 
 ## Entrypoints
 

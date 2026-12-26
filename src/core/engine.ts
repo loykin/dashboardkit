@@ -75,8 +75,8 @@ interface PanelRun {
   controller: AbortController
   /** Requests, variables, and time range the run was started with */
   inputs: string
-  /** pending: until the queries settle. streaming: subscribed. interrupted: stopped by abortAll() */
-  status: 'pending' | 'streaming' | 'interrupted'
+  /** pending: until the queries settle. streaming: subscribed */
+  status: 'pending' | 'streaming'
   /** The inputs changed while pending: run again afterwards */
   rerun: boolean
   unsubscribe: Array<() => void>
@@ -160,8 +160,14 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     lastDashboardSnapshot = stateStore.getSnapshot()
   }
 
-  // Incremented by load() and destroy(). Async work started for an earlier
-  // dashboard stops as soon as it notices the change.
+  // Set by abortAll(). Loading the same config again then finishes the missing work.
+  let suspended = false
+
+  // The running refreshDashboard(), so that a config edit can take over its work
+  let activeRefresh: symbol | null = null
+
+  // Incremented by load(), abortAll(), destroy(), and variable edits. Async work that
+  // was started before stops as soon as it notices the change.
   let loadGeneration = 0
 
   function trackLoad(): () => boolean {
@@ -469,20 +475,25 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     nextConfig: DashboardConfig,
     options: { refresh: boolean },
   ): Promise<void> {
+    // The edit reloads all variables. A refresh it interrupts would leave panels unqueried.
+    const refresh = options.refresh || activeRefresh !== null
+    loadGeneration += 1
     const isCurrentLoad = trackLoad()
+
     const { variables } = buildDefaultStatePatch(nextConfig)
     if (variables) writeEngineState({ variables })
-
     varEngine.load(nextConfig.variables)
-    const changed = await varEngine.refresh(isCurrentLoad)
-    if (!isCurrentLoad()) return
-    syncPanelInstances()
-
-    emitVariableChanges(changed)
-
     clearCache()
     emit({ type: 'config-changed', config: nextConfig })
-    if (options.refresh) await refreshAllPanels()
+
+    if (refresh) {
+      await refreshDashboard({ emitChanges: true })
+      return
+    }
+    const changed = await varEngine.refresh()
+    if (!isCurrentLoad()) return
+    syncPanelInstances()
+    emitVariableChanges(changed)
   }
 
   // Validates first, so a rejected edit leaves the config unchanged.
@@ -526,7 +537,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
   // replaced, but not before its pending queries have settled.
   function beginRun(panelId: string, inputs: string, supersede: boolean): PanelRun | null {
     const existing = panelRuns.get(panelId)
-    if (existing && !supersede && existing.status !== 'interrupted') {
+    if (existing && !supersede) {
       existing.rerun = existing.inputs !== inputs
       if (existing.status === 'pending' || !existing.rerun) return null
     }
@@ -585,7 +596,9 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     const tr = getEffectiveTimeRange()
     // cross-filter sits between global vars and repeat-instance overrides
     const effectiveVariables = { ...buildCtxVariables(), ...buildCrossFilterVariables(instance), ...(instance.variablesOverride ?? {}) }
-    return { tr, variables: effectiveVariables }
+    const activeRequests = instance.config.dataRequests.filter((r) => !r.hide)
+    const inputs = stableJson([activeRequests, effectiveVariables, tr ?? null])
+    return { activeRequests, tr, variables: effectiveVariables, inputs }
   }
 
   function buildDatasourceOperationContext(options: {
@@ -707,7 +720,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     const panelState = store.getState().panels[panelId]
     if (!panelState?.active) return
 
-    const activeRequests = pcfg.dataRequests.filter((r) => !r.hide)
+    const { activeRequests, variables, tr, inputs } = buildPanelQueryContext(instance)
     if (activeRequests.length === 0) {
       stopPanels([panelId])
       if (panelState.rawData !== null || panelState.error !== null) {
@@ -717,8 +730,6 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       return
     }
 
-    const { variables, tr } = buildPanelQueryContext(instance)
-    const inputs = stableJson([activeRequests, variables, tr ?? null])
     const run = beginRun(panelId, inputs, opts.supersede !== false)
     if (!run) return
 
@@ -793,48 +804,56 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
 
   // ─── Variable refresh ─────────────────────────────────────────────────────────
 
-  async function refreshVariables({
-    emitChanges,
-    supersedePanels = true,
-  }: {
+  // Variables a panel waits for before its first query: the ones it references, a
+  // datetime variable, which sets the time range, and any that have no value yet,
+  // because the adapter receives all variables and would see an empty one.
+  function requiredVariables(panel: PanelConfig): string[] {
+    const unset = Object.values(varEngine.getState()).filter((v) => v.value.length === 0).map((v) => v.name)
+    const datetimeVarName = findDatetimeVarName()
+    return [...collectPanelRefs(panel), ...unset, ...(datetimeVarName ? [datetimeVarName] : [])]
+  }
+
+  // Resolves variables (default: all) and queries each panel as soon as the ones it
+  // waits for are ready. A panel is queried again if another variable then changes.
+  async function refreshDashboard({ variables, emitChanges, supersedePanels = true }: {
+    variables?: string[]
     emitChanges: boolean
     supersedePanels?: boolean
   }): Promise<void> {
+    const cfg = store.getState().config
+    if (!cfg) return
+
+    const refresh = Symbol('refresh')
+    activeRefresh = refresh
     const isCurrentLoad = trackLoad()
-    const changed = await varEngine.refresh(isCurrentLoad)
+    const resolution = varEngine.resolve(variables ? { force: variables } : {})
+
+    const startedWith = new Map<string, string>()
+    const start = (instances: PanelRuntimeInstance[]) => Promise.all(
+      instances.map((instance) => {
+        const { inputs } = buildPanelQueryContext(instance)
+        if (startedWith.get(instance.id) === inputs) return
+        startedWith.set(instance.id, inputs)
+        return executePanel(instance.id, { supersede: supersedePanels })
+      }),
+    )
+
+    const panels = cfg.panels.map(async (panel) => {
+      await Promise.all(requiredVariables(panel).map(resolution.settled))
+      if (!isCurrentLoad()) return
+      if (panel.repeat) syncPanelInstances()
+      await start(store.getState().panelInstances.filter((instance) => instance.originId === panel.id))
+    })
+
+    const changed = await resolution.done
     if (!isCurrentLoad()) return
     syncPanelInstances()
-
     if (emitChanges) emitVariableChanges(changed)
+    // Panels whose inputs changed after their first query, and instances that only
+    // exist now, such as those of a custom expander
+    await Promise.all([...panels, start(store.getState().panelInstances)])
 
-    await refreshAllPanels({ supersede: supersedePanels })
-  }
-
-  async function refreshVariableNames(names: string[], isActive: () => boolean): Promise<string[]> {
-    const requested = new Set(names)
-    const changed: string[] = []
-    for (const name of varEngine.getSortedNames()) {
-      if (!isActive()) break
-      if (!requested.has(name)) continue
-      if (await varEngine.refreshOne(name)) changed.push(name)
-    }
-    return changed
-  }
-
-  async function refreshTimeRangeVariables(cfg: DashboardConfig): Promise<string[]> {
-    const names = cfg.variables
-      .filter((variable) => variable.refreshOnTimeRangeChange)
-      .map((variable) => variable.name)
-    if (names.length === 0) return []
-
-    const isCurrentLoad = trackLoad()
-    const directChanged = await refreshVariableNames(names, isCurrentLoad)
-    const downstreamChanged = directChanged.length > 0
-      ? await varEngine.refreshDownstream(directChanged, isCurrentLoad)
-      : []
-    if (!isCurrentLoad()) return []
-    syncPanelInstances()
-    return [...new Set([...directChanged, ...downstreamChanged])]
+    if (activeRefresh === refresh) activeRefresh = null
   }
 
   // ─── Snapshot change handler ──────────────────────────────────────────────────
@@ -874,24 +893,23 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       clearCache()
     }
 
-    const timeRangeChangedVars = timeChanged ? await refreshTimeRangeVariables(cfg) : []
+    if (!timeChanged && changedVars.length === 0) return
+
+    const force = timeChanged ? cfg.variables.filter((v) => v.refreshOnTimeRangeChange).map((v) => v.name) : []
+    const resolvedChanges = await varEngine.resolve({ force, changed: changedVars }).done
     if (!isCurrentLoad()) return
-    emitVariableChanges(timeRangeChangedVars)
 
-    if (changedVars.length > 0) {
-      const downstreamChanged = await varEngine.refreshDownstream(changedVars, isCurrentLoad)
-      if (!isCurrentLoad()) return
+    syncPanelInstances()
+    emitVariableChanges(resolvedChanges)
 
-      syncPanelInstances()
-      const affectedVars = [...new Set([...changedVars, ...downstreamChanged])]
-      emitVariableChanges(downstreamChanged)
+    if (timeChanged) {
+      await api.refreshAll()
+    } else {
+      const affectedVars = [...new Set([...changedVars, ...resolvedChanges])]
       const affected = [...new Set(affectedVars.flatMap((name) => panelsReferencingVar(name)))]
       invalidatePanelCache(affected)
-      // A new time range refreshes every panel below
-      if (!timeChanged) await Promise.all(affected.map((panelId) => executePanel(panelId)))
+      await Promise.all(affected.map((panelId) => executePanel(panelId)))
     }
-
-    if (timeChanged) await api.refreshAll()
   }
 
   // ─── Public API ───────────────────────────────────────────────────────────────
@@ -904,8 +922,11 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       // Skip if this exact config object was already loaded and force is not set.
       // Prevents accidental reloads when a React page component remounts (e.g. on navigation).
       if (!force && config === lastLoadedInput && store.getState().config !== null) {
-        for (const [id, run] of panelRuns) {
-          if (run.status === 'interrupted') void executePanel(id)
+        if (suspended) {
+          suspended = false
+          // Settled variables are kept, and panels with a cached result are not queried
+          const unfinished = Object.values(varEngine.getState()).filter((v) => v.status === 'idle').map((v) => v.name)
+          void refreshDashboard({ variables: unfinished, emitChanges: true, supersedePanels: false })
         }
         return
       }
@@ -916,6 +937,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       lastLoadedInput = config
 
       loadGeneration += 1
+      suspended = false
       stopPanels([...panelRuns.keys()])
 
       if (statePolicy === 'replace-dashboard-variables') {
@@ -956,7 +978,7 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       emit({ type: 'config-changed', config: parsed })
       clearSelections(panelSelections.keys())
 
-      void refreshVariables({ emitChanges: false, supersedePanels: false })
+      void refreshDashboard({ emitChanges: false, supersedePanels: false })
     },
 
     getConfig() { return store.getState().config },
@@ -1032,30 +1054,25 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
       stateStore.setPatch({ variables: { [name]: value } })
     },
 
-    refreshVariables() { return refreshVariables({ emitChanges: true }) },
+    refreshVariables() { return refreshDashboard({ emitChanges: true }) },
 
     // P1-1: refresh a single variable and cascade downstream
     async refreshVariable(name) {
       if (!store.getState().config || !store.getState().variables[name]) return false
 
       const isCurrentLoad = trackLoad()
-      const directChanged = await varEngine.refreshOne(name)
-      const downstreamChanged = directChanged
-        ? await varEngine.refreshDownstream([name], isCurrentLoad)
-        : []
+      const changed = await varEngine.resolve({ force: [name] }).done
       if (!isCurrentLoad()) return false
       syncPanelInstances()
 
-      const anyChanged = directChanged || downstreamChanged.length > 0
-      if (anyChanged) {
-        const allChanged = directChanged ? [name, ...downstreamChanged] : downstreamChanged
-        emitVariableChanges(allChanged)
-        const affected = [...new Set(allChanged.flatMap((n) => panelsReferencingVar(n)))]
+      if (changed.length > 0) {
+        emitVariableChanges(changed)
+        const affected = [...new Set(changed.flatMap((n) => panelsReferencingVar(n)))]
         invalidatePanelCache(affected)
         await Promise.all(affected.map((panelId) => executePanel(panelId)))
       }
 
-      return anyChanged
+      return changed.length > 0
     },
 
     getVariableReadiness(names) { return varEngine.getVariableReadiness(names) },
@@ -1357,7 +1374,10 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
           .map(async (aq) => {
             try {
               await ensureAnnotationQueryAuthorized(cfg, aq)
-              const annotations = await datasourceAdapter.queryAnnotations?.(aq, {
+              if (!datasourceAdapter.queryAnnotations) {
+                throw new Error('The datasource adapter does not implement queryAnnotations')
+              }
+              const annotations = await datasourceAdapter.queryAnnotations(aq, {
                 dashboardId: cfg.id,
                 panelId: '',
                 requestId: aq.id,
@@ -1365,14 +1385,15 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
                 authContext: authCtx,
                 ...(resolvedTr ? { timeRange: resolvedTr } : {}),
                 builtins: varEngine.getBuiltins(tr),
-              }) ?? []
+              })
               const annotationColor = aq.color
               return annotations.map((a): Annotation => ({
                 ...a,
                 source: aq,
                 ...(a.color === undefined && annotationColor !== undefined ? { color: annotationColor } : {}),
               }))
-            } catch {
+            } catch (e) {
+              emit({ type: 'annotation-error', annotationId: aq.id, error: e instanceof Error ? e.message : String(e) })
               return [] as Annotation[]
             }
           }),
@@ -1400,14 +1421,15 @@ export function createDashboardEngine(options: CreateDashboardEngineOptions = {}
     },
 
     abortAll() {
-      const runs = [...panelRuns]
-      stopPanels(runs.map(([id]) => id))
-      // Kept so that loading the same config again resumes these panels
-      for (const [id, run] of runs) panelRuns.set(id, { ...run, status: 'interrupted' })
+      loadGeneration += 1
+      suspended = true
+      varEngine.stop()
+      stopPanels([...panelRuns.keys()])
     },
 
     destroy() {
       loadGeneration += 1
+      varEngine.stop()
       stopPanels([...panelRuns.keys()])
       listeners.clear()
       unsubscribeStateStore()

@@ -612,6 +612,9 @@ and TypeScript configurations.
 // Load a dashboard config into the engine (idempotent — skips if same ref)
 useLoadDashboard(engine, config, options?)
 
+// Subscribe to the loaded config, including edits made through the engine
+const config = useDashboardConfig(engine) // DashboardConfig | null
+
 // Subscribe to panel state (data, loading, error)
 const { data, loading, error } = usePanel<T>(engine, panelId)
 
@@ -641,6 +644,7 @@ engine.subscribe((event) => {
     case 'refresh-changed':
     case 'variable-changed':    // a variable value or options changed
     case 'panel-selection-changed': // cross-filter selection changed
+    case 'annotation-error':        // an annotation query failed
     case 'authorization-denied':    // a query was blocked by the authorize hook
   }
 })
@@ -699,7 +703,7 @@ engine.invalidateCache(panelIds?)
 engine.queryAnnotations(timeRange?)
 
 // Lifecycle
-engine.abortAll()   // cancel in-flight requests (keep engine alive)
+engine.abortAll()   // cancel panel and variable queries (keep engine alive)
 engine.destroy()    // cancel requests + clear listeners + unsubscribe store
 
 // Runtime registration (add plugins after creation)
@@ -811,7 +815,8 @@ engine.setAuthContext({ subject: { id: 'user-2', roles: ['admin'] } })
 ```
 
 `authorize` runs before panel, variable, annotation, and preview queries. A denied
-annotation query returns no annotations and emits `authorization-denied`. The check runs in the browser, so the backend must enforce
+annotation query returns no annotations and emits `authorization-denied` and
+`annotation-error`. The check runs in the browser, so the backend must enforce
 the same permissions.
 
 ## Engine Lifecycle
@@ -825,8 +830,20 @@ useEffect(() => () => engine.abortAll(), [engine])   // layout-level effect
 useEffect(() => () => engine.destroy(),  [engine])   // app-level effect
 ```
 
-Loading the same config object again after `abortAll()` queries only the panels
-that were interrupted.
+Loading the same config object again after `abortAll()` continues where it
+stopped: only unfinished variables and panels are queried.
+
+### Load Order
+
+`load()` resolves independent variables at the same time and dependents after
+their parents. A panel is queried once these variables are resolved:
+
+- the ones it references, and a `datetime` variable if there is one
+- any variable that has no value yet from the state store or a default
+
+If another variable then changes to a different value, the panel is queried again,
+because the adapter receives all variables. Give variables a `defaultValue` so
+that panels do not have to wait for them.
 
 ## Dashboard Config Schema
 

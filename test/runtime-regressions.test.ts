@@ -810,3 +810,221 @@ test('dropping selections by load() or removePanel() notifies subscribers', asyn
   engine.load(dashboard())
   assert.deepEqual(cleared, ['a', 'b'])
 })
+
+// ─── 18. Loading waits only for what is needed ────────────────────────────────
+
+function controlledVariables() {
+  const queries = new Map<string, { resolve: (o: VariableOption[]) => void; signal: AbortSignal | undefined; count: number }>()
+  const metricFindQuery: DashboardDatasourceAdapter['metricFindQuery'] = (request, context) => {
+    const { promise, resolve } = deferred<VariableOption[]>()
+    const key = String(request.query)
+    queries.set(key, { resolve, signal: context.signal, count: (queries.get(key)?.count ?? 0) + 1 })
+    return promise
+  }
+  return { queries, metricFindQuery }
+}
+
+test('independent variables are queried at the same time, dependents after their parents', async () => {
+  const { queries, metricFindQuery } = controlledVariables()
+  const { engine } = setup({ metricFindQuery })
+  engine.load(dashboard({
+    variables: [queryVariable('a', 'qa'), queryVariable('b', 'qb'), queryVariable('c', 'qc $a')],
+  }))
+  await settle()
+  assert.deepEqual([...queries.keys()], ['qa', 'qb'])
+  assert.equal(engine.getVariable('c')?.loading, true)
+
+  queries.get('qa')!.resolve(options('1'))
+  await settle()
+  assert.deepEqual([...queries.keys()], ['qa', 'qb', 'qc $a'])
+})
+
+test('a variable with two changed parents is resolved once', async () => {
+  const seen: unknown[] = []
+  const { engine } = setup({
+    async metricFindQuery(request, { variables }) {
+      if (String(request.query).startsWith('leaf')) seen.push([variables['l'], variables['r']])
+      return options(`${request.query as string}:${variables['root'] as string}`)
+    },
+  })
+  engine.load(dashboard({
+    variables: [
+      { name: 'root', type: 'custom', options: { values: '1,2' } },
+      queryVariable('l', 'l$root'),
+      queryVariable('r', 'r$root'),
+      queryVariable('leaf', 'leaf$l$r'),
+    ],
+  }))
+  await settle()
+  seen.length = 0
+  engine.setVariable('root', '2')
+  await settle()
+  assert.deepEqual(seen, [['l$root:2', 'r$root:2']])
+})
+
+test('a panel is queried as soon as the variables it uses are resolved', async () => {
+  const { queries, metricFindQuery } = controlledVariables()
+  const { engine, calls } = setup({ metricFindQuery })
+  engine.load(dashboard({
+    variables: [
+      { ...queryVariable('fast', 'fast'), defaultValue: 'x' },
+      { ...queryVariable('slow', 'slow'), defaultValue: 'y' },
+    ],
+    panels: [
+      panel('none'), panel('usesFast', '$fast'), panel('usesSlow', '$slow'),
+      panel('repeated', 'q', { repeat: 'fast' }),
+    ],
+  }))
+  const queried = () => calls.map((c) => c.panelId).sort()
+  await settle()
+  assert.deepEqual(queried(), ['none'])
+
+  queries.get('fast')!.resolve(options('x'))
+  await settle()
+  assert.deepEqual(queried(), ['none', 'repeated', 'usesFast'])
+
+  queries.get('slow')!.resolve(options('y'))
+  await settle()
+  assert.deepEqual(queried(), ['none', 'repeated', 'usesFast', 'usesSlow'])
+  assert.equal(calls.at(-1)?.variables['slow'], 'y')
+})
+
+test('an adapter never keeps a result that was queried with an unresolved variable', async () => {
+  const { queries, metricFindQuery } = controlledVariables()
+  const { engine, calls } = setup({ metricFindQuery })
+  engine.load(dashboard({
+    variables: [queryVariable('unset', 'unset'), { ...queryVariable('outdated', 'outdated'), defaultValue: 'gone' }],
+    panels: [panel('p')],
+  }))
+  await settle()
+  assert.equal(calls.length, 0)
+
+  queries.get('unset')!.resolve(options('1'))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.variables), [{ unset: '1', outdated: 'gone' }])
+
+  queries.get('outdated')!.resolve(options('2'))
+  await settle()
+  assert.deepEqual(calls.at(-1)?.variables, { unset: '1', outdated: '2' })
+  assert.equal(calls.length, 2)
+})
+
+test('every panel waits for a datetime variable, which sets the time range', async () => {
+  const slow = deferred<VariableOption[]>()
+  const { engine, calls } = setup({}, {
+    variableTypes: [{ id: 'datetime', name: 'Time', optionsSchema: {}, resolve: () => slow.promise }],
+  })
+  engine.load(dashboard({ variables: [{ name: 'time', type: 'datetime' }], panels: [panel('p')] }))
+  await settle()
+  assert.equal(calls.length, 0)
+  slow.resolve(options('now-3h|now'))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.timeRange?.raw?.from), ['now-3h'])
+})
+
+// ─── 19. abortAll stops everything, load continues it ─────────────────────────
+
+test('abortAll cancels variable queries, and loading again finishes only what is missing', async () => {
+  const { queries, metricFindQuery } = controlledVariables()
+  const { engine, calls } = setup({ metricFindQuery })
+  const config = dashboard({
+    variables: [queryVariable('done', 'done'), { ...queryVariable('open', 'open'), defaultValue: '2' }],
+    panels: [panel('p', '$done'), panel('waiting', '$open')],
+  })
+  engine.load(config)
+  await settle()
+  queries.get('done')!.resolve(options('1'))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.panelId), ['p'])
+
+  engine.abortAll()
+  assert.equal(queries.get('open')!.signal?.aborted, true)
+  assert.equal(engine.getVariable('open')?.loading, false)
+  queries.get('open')!.resolve(options('late'))
+  await settle()
+  assert.deepEqual(engine.getVariable('open')?.options, [])
+  assert.deepEqual(calls.map((c) => c.panelId), ['p'])
+
+  engine.load(config)
+  await settle()
+  queries.get('open')!.resolve(options('2'))
+  await settle()
+  assert.equal(engine.getVariable('open')?.status, 'success')
+  assert.equal(queries.get('done')!.count, 1)
+  assert.deepEqual(calls.map((c) => c.panelId), ['p', 'waiting'])
+})
+
+test('a superseded variable query is aborted', async () => {
+  const signals: Array<AbortSignal | undefined> = []
+  const { engine } = setup({
+    metricFindQuery: (_request, { signal }) => {
+      signals.push(signal)
+      return new Promise(() => {})
+    },
+  })
+  engine.load(dashboard({ variables: [queryVariable('v', 'q')] }))
+  await settle()
+  void engine.refreshVariable('v')
+  await settle()
+  assert.deepEqual(signals.map((s) => s?.aborted), [true, false])
+})
+
+test('a variable edit is announced at once and does not strand waiting panels', async () => {
+  const { queries, metricFindQuery } = controlledVariables()
+  const { engine, calls } = setup({ metricFindQuery })
+  engine.load(dashboard({ variables: [queryVariable('v', 'q')], panels: [panel('p', '$v')] }))
+  await settle()
+
+  const saved: number[] = []
+  engine.subscribe((event) => { if (event.type === 'config-changed') saved.push(event.config.variables.length) })
+  void engine.addVariable({ name: 'extra', type: 'textbox' }, { refresh: false })
+  assert.deepEqual(saved, [2])
+
+  await settle()
+  queries.get('q')!.resolve(options('x'))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.variables['v']), ['x'])
+})
+
+// ─── 20. Unsupported features are errors ──────────────────────────────────────
+
+test('a query variable reports an adapter that cannot query variables', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ variables: [queryVariable('v', 'q')] }))
+  await settle()
+  assert.equal(engine.getVariable('v')?.status, 'error')
+  assert.match(engine.getVariable('v')?.error ?? '', /metricFindQuery/)
+})
+
+test('an unregistered variable type is an error, not an endless wait', async () => {
+  const { engine } = setup()
+  engine.load(dashboard({ variables: [{ name: 'v', type: 'nope' }] }))
+  await settle()
+  assert.equal(engine.getVariable('v')?.status, 'error')
+  assert.match(engine.getVariable('v')?.error ?? '', /nope/)
+})
+
+test('a failed annotation query is reported and does not hide the others', async () => {
+  const { engine } = setup({
+    async queryAnnotations(query) {
+      if (query.id === 'bad') throw new Error('down')
+      return [{ time: 1 }]
+    },
+  })
+  const errors: unknown[] = []
+  engine.subscribe((event) => { if (event.type === 'annotation-error') errors.push([event.annotationId, event.error]) })
+  engine.load(dashboard({
+    annotations: ['bad', 'good'].map((id) => ({ id, name: id, datasourceUid: 'ds', query: 'q' })),
+  }))
+  assert.equal((await engine.queryAnnotations()).length, 1)
+  assert.deepEqual(errors, [['bad', 'down']])
+})
+
+test('annotations report an adapter that cannot query them', async () => {
+  const { engine } = setup()
+  const errors: string[] = []
+  engine.subscribe((event) => { if (event.type === 'annotation-error') errors.push(event.error) })
+  engine.load(dashboard({ annotations: [{ id: 'a', name: 'a', datasourceUid: 'ds', query: 'q' }] }))
+  await engine.queryAnnotations()
+  assert.match(errors[0] ?? '', /queryAnnotations/)
+})

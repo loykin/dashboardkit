@@ -29,6 +29,7 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 |---|---|
 | Anything that belongs to the loaded dashboard | `const isCurrentLoad = trackLoad()` before, `isCurrentLoad()` after |
 | Resolving one variable | `isLatest()` in `resolveOne()` |
+| Starting the next variable of a `resolve()` | `session` in the variable engine |
 | A panel query or stream | `isCurrentRun(panelId, run)` or `assertCurrentRun(panelId, run)` |
 
 - **Do** read the state again after the `await`. A snapshot taken before it is outdated.
@@ -45,6 +46,16 @@ controller, inputs, status and stream subscriptions.
   changes. A layout change keeps requests and streams alive.
 - **Do** include every input that affects the result in the cache key (`cacheKey()`) and in `inputs` in
   `executePanel()`.
+
+## Loading
+
+- **Do** resolve several variables with one `varEngine.resolve()` call. Separate calls query a shared
+  dependent more than once.
+- **Do** end `refreshDashboard()` with every panel showing data for the current inputs. The adapter receives
+  all variables, also those the panel does not reference.
+- **Do** make new background work stop on `abortAll()` and continue on the next `load()` of the same config.
+- **Do** report a missing adapter method or an unknown plugin type as an error on the variable, panel or
+  annotation that needs it. An empty result looks like valid data.
 
 ## Cache
 

@@ -36,16 +36,31 @@ export interface VariableEngineOptions {
   getTimeRange?: () => { from: string; to: string } | undefined
 }
 
+/** A running resolution of several variables. Neither promise rejects. */
+export interface VariableResolution {
+  /** Settles when the variable is resolved, has failed, or did not need to be resolved */
+  settled(name: string): Promise<void>
+  /** The names whose value changed */
+  done: Promise<string[]>
+}
+
 export interface VariableEngine {
   registerType(def: VariableTypePluginDef): void
   registerEngineVariable(config: VariableConfig): void
   /** Throws CircularDependencyError if these variables could not be loaded. Changes nothing. */
   validate(variables: VariableConfig[], engineVariable?: VariableConfig): void
   load(variables: VariableConfig[]): void
-  /** `isActive` stops the remaining work once it returns false. */
-  refresh(isActive?: () => boolean): Promise<string[]>
+  /**
+   * Resolves the `force` variables (default: all) and every variable that depends on
+   * one that changed, including the `changed` ones. Independent variables run at the
+   * same time.
+   */
+  resolve(plan?: { force?: Iterable<string>; changed?: Iterable<string> }): VariableResolution
+  /** Aborts running resolutions. Unfinished variables go back to `idle`. */
+  stop(): void
+  refresh(): Promise<string[]>
   refreshOne(name: string): Promise<boolean>
-  refreshDownstream(changedNames: string[], isActive?: () => boolean): Promise<string[]>
+  refreshDownstream(changedNames: string[]): Promise<string[]>
   /** Gives a stored value the shape its config declares: an array for multi, else a string. */
   normalizeValue(name: string, value: string | string[]): string | string[]
   getVariables(): Record<string, string | string[]>
@@ -152,9 +167,25 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   let variableConfigs: VariableConfig[] = []
   let engineScopedConfigs: VariableConfig[] = []
 
-  // Identifies the latest resolution per variable. load() clears it, so a response
-  // that arrives after a newer resolution or a config change is discarded.
-  const latestRuns = new Map<string, symbol>()
+  // The latest resolution per variable. A newer one, stop(), or load() aborts it, and
+  // a response that arrives afterwards is discarded.
+  const latestRuns = new Map<string, AbortController>()
+
+  // Replaced by stop() and load(), so that running resolve() calls start nothing more
+  let session = Symbol('session')
+
+  function abortRuns(): void {
+    session = Symbol('session')
+    for (const run of latestRuns.values()) run.abort()
+    latestRuns.clear()
+  }
+
+  function startRun(name: string): AbortController {
+    latestRuns.get(name)?.abort()
+    const run = new AbortController()
+    latestRuns.set(name, run)
+    return run
+  }
 
   const getTimeRange = options.getTimeRange ?? (() => options.stateStore.getSnapshot().timeRange)
 
@@ -167,7 +198,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     return value === undefined ? undefined : normalizeVariableValue(vcfg, value)
   }
 
-  function datasourceContext() {
+  function datasourceContext(signal: AbortSignal) {
     const cfg = options.getDashboardConfig()
     const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
     const timeRange = getTimeRange()
@@ -176,6 +207,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       ...(timeRange !== undefined ? { timeRange: resolveTimeRange(timeRange) } : {}),
       authContext: options.getAuthContext(),
       builtins: buildCtxBuiltins(timeRange, dashboard),
+      signal,
     }
   }
 
@@ -253,14 +285,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     const vcfg = variableConfigs.find((v) => v.name === name)
     if (!vcfg) return false
 
-    const vtDef = vtMap.get(vcfg.type)
-    if (!vtDef) {
-      console.warn(`[dashboardkit] Unknown variable type: ${vcfg.type}`)
-      return false
-    }
-
-    const run = Symbol(name)
-    latestRuns.set(name, run)
+    const run = startRun(name)
     const isLatest = () => latestRuns.get(name) === run
 
     store.setState((s) => ({
@@ -270,11 +295,14 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
 
     let changed = false
     try {
+      const vtDef = vtMap.get(vcfg.type)
+      if (!vtDef) throw new Error(`Unknown variable type: ${vcfg.type}`)
+
       const cfg = options.getDashboardConfig()
       const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
 
       if (vcfg.dataRequest) {
-        await datasourceAdapter.validateRequest?.(vcfg.dataRequest, datasourceContext())
+        await datasourceAdapter.validateRequest?.(vcfg.dataRequest, datasourceContext(run.signal))
         if (cfg) await options.authorizeVariableQuery?.(cfg, vcfg, vcfg.dataRequest)
         if (!isLatest()) return false
       }
@@ -285,7 +313,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
         dashboard,
         authContext: options.getAuthContext(),
         queryVariableOptions(request) {
-          return datasourceAdapter.metricFindQuery?.(request, datasourceContext()) ?? Promise.resolve([])
+          if (!datasourceAdapter.metricFindQuery) {
+            return Promise.reject(new Error('The datasource adapter does not implement metricFindQuery'))
+          }
+          return datasourceAdapter.metricFindQuery(request, datasourceContext(run.signal))
         },
       }
 
@@ -326,6 +357,44 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     return changed
   }
 
+  function resolve({ force = sortedVarNames, changed = [] }: {
+    force?: Iterable<string>
+    changed?: Iterable<string>
+  } = {}): VariableResolution {
+    const forced = new Set(force)
+    const alreadyChanged = new Set(changed)
+    const currentSession = session
+    const changedNames = new Set<string>()
+    // Resolves to whether dependents have to follow
+    const tasks = new Map<string, Promise<boolean>>()
+
+    // Forced variables are loading from the start, also while they wait for a parent
+    store.setState((s) => {
+      const next = { ...s }
+      for (const name of forced) {
+        if (next[name]) next[name] = { ...next[name], loading: true, error: null, status: 'loading' }
+      }
+      return next
+    })
+
+    // Sorted order puts the tasks of all parents in place first
+    for (const name of sortedVarNames) {
+      const request = variableConfigs.find((v) => v.name === name)?.dataRequest
+      const parents = requestRefs(request, templateAdapter).flatMap((ref) => tasks.get(ref) ?? [])
+      tasks.set(name, (async () => {
+        const parentChanged = (await Promise.all(parents)).includes(true)
+        if (session !== currentSession) return false
+        if ((forced.has(name) || parentChanged) && await resolveOne(name)) changedNames.add(name)
+        return alreadyChanged.has(name) || changedNames.has(name)
+      })())
+    }
+
+    return {
+      async settled(name) { await tasks.get(name) },
+      done: Promise.all(tasks.values()).then(() => [...tasks.keys()].filter((name) => changedNames.has(name))),
+    }
+  }
+
   return {
     registerType(def) {
       vtMap.set(def.id, def)
@@ -341,7 +410,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
 
     load(dashboardVars) {
       const { configs, order } = planVariables(dashboardVars, engineScopedConfigs)
-      latestRuns.clear()
+      abortRuns()
       variableConfigs = configs
       sortedVarNames = order
 
@@ -359,46 +428,28 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       store.setState(initState, true)
     },
 
-    async refresh(isActive = () => true) {
-      const changed: string[] = []
-      for (const name of sortedVarNames) {
-        if (!isActive()) break
-        if (await resolveOne(name)) changed.push(name)
-      }
-      return changed
+    resolve,
+
+    stop() {
+      abortRuns()
+      store.setState((s) => Object.fromEntries(
+        Object.entries(s).map(([name, state]) => [
+          name,
+          state.loading ? { ...state, loading: false, status: 'idle' as const } : state,
+        ]),
+      ), true)
+    },
+
+    refresh() {
+      return resolve().done
     },
 
     refreshOne(name) {
       return resolveOne(name)
     },
 
-    // P0-2: transitive cascade using BFS over sorted variable order
-    async refreshDownstream(changedNames, isActive = () => true) {
-      const queue = [...changedNames]
-      const visited = new Set(changedNames)
-      const changed: string[] = []
-
-      while (queue.length > 0) {
-        const current = queue.shift()!
-        const currentIndex = sortedVarNames.indexOf(current)
-        if (currentIndex === -1) continue
-
-        for (const name of sortedVarNames.slice(currentIndex + 1)) {
-          if (!isActive()) return changed
-          if (visited.has(name)) continue
-          const vcfg = variableConfigs.find((v) => v.name === name)
-          if (!requestRefs(vcfg?.dataRequest, templateAdapter).includes(current)) continue
-
-          visited.add(name)
-          const didChange = await resolveOne(name)
-          if (didChange) {
-            changed.push(name)
-            queue.push(name)
-          }
-        }
-      }
-
-      return changed
+    refreshDownstream(changedNames) {
+      return resolve({ force: [], changed: changedNames }).done
     },
 
     normalizeValue(name, value) {

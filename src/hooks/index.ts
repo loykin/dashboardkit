@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { createEditorAddon } from '../addons/editor'
 import type { CoreEngineAPI } from '../schema'
 import type {
@@ -15,15 +15,10 @@ import type {
   VariableState,
 } from '../schema'
 import { getStore } from '../internal/store-access'
+import type { EngineStore } from '../internal/store-access'
+import { useEngineState } from '../internal/use-engine-state'
 
-function sameLoadOptions(
-  left: DashboardLoadOptions | undefined,
-  right: DashboardLoadOptions | undefined,
-): boolean {
-  if (left === right) return true
-  if (!left || !right) return false
-  return left.statePolicy === right.statePolicy && left.state === right.state
-}
+const wholeState = (state: EngineStore) => state
 
 // ─── useLoadDashboard ───────────────────────────────────────────────────────────
 // Load external dashboard config into the engine (one-way boundary).
@@ -34,17 +29,17 @@ export function useLoadDashboard(
   config: DashboardInput,
   loadOptions?: DashboardLoadOptions,
 ): void {
-  const loadedConfigRef = useRef<DashboardInput | null>(null)
-  const loadOptionsRef = useRef<DashboardLoadOptions | undefined>(undefined)
+  const { statePolicy, state, force } = loadOptions ?? {}
 
+  // The engine skips a config it has already loaded, and continues one that
+  // abortAll() interrupted, so this has to run on every mount.
   useEffect(() => {
-    if (loadedConfigRef.current === config && sameLoadOptions(loadOptionsRef.current, loadOptions)) {
-      return
-    }
-    engine.load(config, loadOptions)
-    loadedConfigRef.current = config
-    loadOptionsRef.current = loadOptions
-  }, [engine, config, loadOptions])
+    engine.load(config, {
+      ...(statePolicy !== undefined ? { statePolicy } : {}),
+      ...(state !== undefined ? { state } : {}),
+      ...(force !== undefined ? { force } : {}),
+    })
+  }, [engine, config, statePolicy, state, force])
 }
 
 // ─── useDashboard ───────────────────────────────────────────────────────────────
@@ -60,14 +55,7 @@ export interface UseDashboardResult {
 }
 
 export function useDashboard(engine: CoreEngineAPI): UseDashboardResult {
-  const store = getStore(engine)
-
-  const [state, setState] = useState(() => store.getState())
-
-  useEffect(() => {
-    setState(store.getState())
-    return store.subscribe((s) => setState(s))
-  }, [store])
+  const state = useEngineState(engine, wholeState)
 
   const setVariable = useCallback(
     (name: string, value: string | string[]) => engine.setVariable(name, value),
@@ -85,6 +73,13 @@ export function useDashboard(engine: CoreEngineAPI): UseDashboardResult {
   }
 }
 
+// ─── useDashboardConfig ─────────────────────────────────────────────────────────
+// Subscribe to the loaded config, including edits made through the engine.
+
+export function useDashboardConfig(engine: CoreEngineAPI): DashboardConfig | null {
+  return useEngineState(engine, (s) => s.config)
+}
+
 // ─── useVariable ────────────────────────────────────────────────────────────────
 // Subscribe to a single variable's value, options, and loading state.
 
@@ -96,39 +91,16 @@ export interface UseVariableResult {
   setValue: (value: string | string[]) => void
 }
 
-export function useVariable(engine: CoreEngineAPI, name: string): UseVariableResult {
-  const store = getStore(engine)
-
-  const [varState, setVarState] = useState<VariableState>(
-    () => store.getState().variables[name] ?? {
-      name,
-      type: '',
-      value: '',
-      options: [],
-      loading: false,
-      error: null,
-      status: 'idle',
-    },
+function useVariableState(engine: CoreEngineAPI, name: string): VariableState {
+  const empty = useMemo<VariableState>(
+    () => ({ name, type: '', value: '', options: [], loading: false, error: null, status: 'idle' }),
+    [name],
   )
+  return useEngineState(engine, (s) => s.variables[name]) ?? empty
+}
 
-  useEffect(() => {
-    setVarState(
-      store.getState().variables[name] ?? {
-        name,
-        type: '',
-        value: '',
-        options: [],
-        loading: false,
-        error: null,
-        status: 'idle',
-      },
-    )
-
-    return store.subscribe((s) => {
-      const next = s.variables[name]
-      if (next) setVarState(next)
-    })
-  }, [store, name])
+export function useVariable(engine: CoreEngineAPI, name: string): UseVariableResult {
+  const varState = useVariableState(engine, name)
 
   const setValue = useCallback(
     (value: string | string[]) => engine.setVariable(name, value),
@@ -164,38 +136,11 @@ export function usePanel<TData = unknown>(
 ): UsePanelResult<TData> {
   const store = getStore(engine)
 
-  const [panelState, setPanelState] = useState<PanelState>(
-    () => store.getState().panels[panelId] ?? {
-      id: panelId,
-      data: null,
-      rawData: null,
-      loading: false,
-      error: null,
-      width: 0,
-      height: 0,
-      active: true,
-    },
+  const empty = useMemo<PanelState>(
+    () => ({ id: panelId, data: null, rawData: null, loading: false, error: null, width: 0, height: 0, active: true, streaming: false }),
+    [panelId],
   )
-
-  useEffect(() => {
-    setPanelState(
-      store.getState().panels[panelId] ?? {
-        id: panelId,
-        data: null,
-        rawData: null,
-        loading: false,
-        error: null,
-        width: 0,
-        height: 0,
-        active: true,
-      },
-    )
-
-    return store.subscribe((s) => {
-      const next = s.panels[panelId]
-      if (next) setPanelState(next)
-    })
-  }, [store, panelId])
+  const panelState = useEngineState(engine, (s) => s.panels[panelId]) ?? empty
 
   // IntersectionObserver — toggle active state on viewport enter/exit
   const observerRef = useRef<IntersectionObserver | null>(null)
@@ -285,13 +230,7 @@ export function usePanelDraftEditor(
   engine: CoreEngineAPI,
   panelId: string | null,
 ): UsePanelDraftEditorResult {
-  const store = getStore(engine)
-  const [instances, setInstances] = useState<PanelRuntimeInstance[]>(() => store.getState().panelInstances)
-
-  useEffect(() => {
-    setInstances(store.getState().panelInstances)
-    return store.subscribe((s) => setInstances(s.panelInstances))
-  }, [store])
+  const instances = useEngineState(engine, (s) => s.panelInstances)
 
   const instance = panelId ? (instances.find((p) => p.id === panelId) ?? null) : null
 
@@ -341,26 +280,11 @@ export interface UseVariableEditorResult {
   refresh(): Promise<boolean>
 }
 
-function defaultVarState(name: string): VariableState {
-  return { name, type: '', value: '', options: [], loading: false, error: null, status: 'idle' }
-}
-
 export function useVariableEditor(
   engine: CoreEngineAPI,
   name: string,
 ): UseVariableEditorResult {
-  const store = getStore(engine)
-  const [varState, setVarState] = useState<VariableState>(
-    () => store.getState().variables[name] ?? defaultVarState(name),
-  )
-
-  useEffect(() => {
-    setVarState(store.getState().variables[name] ?? defaultVarState(name))
-    return store.subscribe((s) => {
-      const next = s.variables[name]
-      if (next) setVarState(next)
-    })
-  }, [store, name])
+  const varState = useVariableState(engine, name)
 
   const setValue = useCallback(
     (value: string | string[]) => engine.setVariable(name, value),
@@ -469,6 +393,7 @@ export function useAnnotations(
     fetch()
     const unsubscribe = engine.subscribe((e) => {
       if (e.type === 'time-range-changed' || e.type === 'config-changed') fetch()
+      if (e.type === 'annotation-error') setError(e.error)
     })
     return () => {
       latestFetch.current = null
