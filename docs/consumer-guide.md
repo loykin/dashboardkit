@@ -93,6 +93,9 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
   `dataRequests[].options` or `options`. The engine reads dependencies from there, and a panel that
   does not reference a variable is not refreshed when it changes.
 - **Do** set a `defaultValue`. Every panel waits for a variable that has no value yet.
+- **Do** set `keepSelection` if users may clear a variable or open links with values that are no longer
+  listed. Otherwise such a selection is replaced.
+- **Do** expect panels to show an error, and not to be queried, while a variable they reference has failed.
 - **Do** choose the type by how the value is constrained:
 
 | Value | Type |
@@ -122,7 +125,11 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Don't** mutate the object returned by `getConfig()`. Subscribers are not notified.
 - **Do** save `engine.getConfig()`. Do not save `getPanelInstances()`, which contains repeated copies.
 - **Do** pass `{ refresh: false }` for layout-only updates. Requests in flight continue.
-- **Don't** call `load()` to apply an edit. It resets panel data. Use the CRUD methods.
+- **Do** call `load()` with the whole config if the application keeps the document itself, for example after
+  a save or an undo. With the same `id`, only what changed is queried. It is not a refresh: use
+  `refreshAll()` for that.
+- **Don't** read current values from `stateStore.getSnapshot()`. It lacks everything the user has not
+  selected. Use the engine or the hooks.
 
 ## Refresh and cache
 

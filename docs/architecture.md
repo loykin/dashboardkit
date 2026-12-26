@@ -27,11 +27,12 @@ React adapters subscribe to the engine's internal store with `useEngineState()`
 | State | Lives in | Written by |
 |---|---|---|
 | Dashboard config | Engine store | `load()` and the CRUD methods |
-| Variable values, time range, refresh | `DashboardStateStore` | Application, and the engine when it applies defaults or replaces an invalid value |
+| Selected variable values, time range, refresh | `DashboardStateStore` | Application, and the engine when it selects a first option or replaces an invalid value |
+| Current values: selected, else the config default | Derived by `readState()` | Nobody |
 | Variable options and status | Variable engine | Variable resolution |
 | Panel instances | Engine store, derived from config and variables | `syncPanelInstances()` |
 | Panel data | Engine store | `executePanel()` |
-| Running queries and streams | `panelRuns` in the engine | `beginRun()`, `stopPanels()` |
+| Latest execution of each panel, and its inputs | `panelRuns` in the engine | `beginRun()`, `stopPanels()` |
 | Cross-filter selections | Engine memory, never saved | `setPanelQueryScope()` |
 
 ## Flow of a variable change
@@ -39,7 +40,7 @@ React adapters subscribe to the engine's internal store with `useEngineState()`
 ```
 setVariable(name, value)
   → stateStore.setPatch
-  → handleDashboardSnapshotChange     diff against the last snapshot
+  → handleStateChange                 compare with the last handled state
       → varEngine.resolve             resolve dependents, in parallel where possible
       → syncPanelInstances            repeat panels may change
       → executePanel                  panels that reference a changed variable
@@ -48,7 +49,8 @@ setVariable(name, value)
 
 `load()` and `refreshVariables()` run `refreshDashboard()`, which resolves variables in parallel and queries
 each panel once the variables it waits for are ready. The rules are in
-[README: Load Order](../README.md#load-order).
+[README: Load Order](../README.md#load-order). A config with the loaded `id` goes through `loadNewVersion()`,
+which keeps unchanged results ([decisions/0003](decisions/0003-same-id-is-a-new-version.md)).
 
 ## Entrypoints
 

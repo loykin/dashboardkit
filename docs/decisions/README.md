@@ -6,6 +6,8 @@ decision is not rewritten: to change it, write a new one and mark the old one `S
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-refresh-queries-unless-ttl.md) | A refresh queries the datasource unless a TTL allows the cache | Accepted |
+| [0002](0002-defaults-are-not-written-to-state.md) | Config defaults are not written to the state store | Accepted |
+| [0003](0003-same-id-is-a-new-version.md) | Loading a config with the loaded id applies a new version | Accepted |
 
 ## Template
 

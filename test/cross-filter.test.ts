@@ -142,7 +142,7 @@ test('panel-selection-changed event is emitted', async () => {
   assert.equal((clearEvent as Extract<EngineEvent, { type: 'panel-selection-changed' }>).selection, null)
 })
 
-test('cross-filter is cleared on dashboard load', async () => {
+test('cross-filter is cleared when another dashboard is loaded', async () => {
   const received: Record<string, DashboardDatasourceQueryContext> = {}
   const ds = defineDatasource({
     uid: 'ds',
@@ -161,12 +161,11 @@ test('cross-filter is cleared on dashboard load', async () => {
   cf.setPanelSelection('p1', { country: 'US' })
   await new Promise<void>((r) => setTimeout(r, 50))
 
-  // Reload dashboard — cross-filter should be cleared
-  engine.load(makeConfig())
+  engine.load({ ...makeConfig(), id: 'other' })
   await new Promise<void>((r) => setTimeout(r, 50))
 
-  assert.equal(received['p1']?.variables['country'], undefined, 'cross-filter cleared after reload')
-  assert.deepEqual(cf.getPanelSelections(), {}, 'selections empty after reload')
+  assert.equal(received['p1']?.variables['country'], undefined, 'cross-filter cleared')
+  assert.deepEqual(cf.getPanelSelections(), {}, 'no selections left')
 })
 
 test('multiple panel selections are merged for the panels they did not come from', async () => {

@@ -15,9 +15,11 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 - **Don't** suppress state store events across an `await`. User changes made in that window would be
   lost.
 
-- **Don't** store a variable value anywhere but the state store. `varEngine.getState()` reads it from there.
-- **Do** compare and emit values through `varEngine.normalizeValue()`. A URL store cannot tell `"a"` from
-  `["a"]`, so a raw value may not have the shape the config declares.
+- **Do** read current values with `readState()` or `varEngine.getValues()`. The store lacks unselected
+  values ([decisions/0002](../decisions/0002-defaults-are-not-written-to-state.md)), and a URL store cannot
+  tell `"a"` from `["a"]`, so a raw value may not have the shape the config declares.
+- **Don't** keep a copy of a variable value, and don't write a default to the store.
+- **Do** call `announceStateChange()` after a config change as well. A new default changes the state.
 - **Do** validate input completely before changing state: `DashboardConfigSchema.parse()`, then
   `varEngine.validate()`. A rejected `load()` or edit leaves the engine as it was.
 
@@ -36,16 +38,17 @@ variable, moved a panel or opened another dashboard. Unless noted, the rules bel
 
 ## Panel runs
 
-A `PanelRun` in `panelRuns` holds everything that belongs to one execution of a panel: its abort
-controller, inputs, status and stream subscriptions.
+A `PanelRun` in `panelRuns` holds everything that belongs to the latest execution of a panel: its abort
+controller, inputs, status and stream subscriptions. A finished run stays with the status `done`, so that
+a later load can tell whether the panel already shows the right data. A failed run is removed.
 
 - **Do** add per-execution state to `PanelRun`. A separate map keyed by panel id has to be cleaned up on
   every path that replaces or removes a panel, and one is always missed.
 - **Do** end runs with `stopPanels()`. It aborts, unsubscribes and settles the loading state together.
-- **Do** stop a run only when its result is obsolete. `panelDataConfigChanged()` decides this for config
+- **Do** stop a run only when its result is obsolete. `panelDataConfig()` decides this for config
   changes. A layout change keeps requests and streams alive.
 - **Do** include every input that affects the result in the cache key (`cacheKey()`) and in `inputs` in
-  `executePanel()`.
+  `buildPanelQueryContext()`.
 
 ## Loading
 
@@ -56,6 +59,10 @@ controller, inputs, status and stream subscriptions.
 - **Do** make new background work stop on `abortAll()` and continue on the next `load()` of the same config.
 - **Do** report a missing adapter method or an unknown plugin type as an error on the variable, panel or
   annotation that needs it. An empty result looks like valid data.
+
+- **Don't** send a request that references a failed variable. Check with `findFailedVariable()`. After a
+  resolution, use `affected` rather than `changed` to find what to query: a variable can recover without
+  changing its value.
 
 ## Cache
 

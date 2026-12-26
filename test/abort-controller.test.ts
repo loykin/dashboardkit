@@ -126,7 +126,7 @@ test('previous panel request is aborted when a newer request starts', async () =
   assert.deepEqual(queryResultToTableRows(state!.rawData![0]!).rows, [['new']])
 })
 
-test('load() aborts pending panel requests before replacing dashboard state', async () => {
+test('loading another dashboard aborts pending panel requests', async () => {
   let capturedSignal: AbortSignal | undefined
   let releaseInitial!: () => void
   let queryCount = 0
@@ -157,8 +157,7 @@ test('load() aborts pending panel requests before replacing dashboard state', as
 
   const previousSignal = capturedSignal
 
-  // Reload — should abort all existing panel controllers
-  engine.load(makeConfig())
+  engine.load({ ...makeConfig(), id: 'other' })
 
   assert.ok(previousSignal?.aborted, 'load() should abort previous panel controllers')
   releaseInitial()

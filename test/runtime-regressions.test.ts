@@ -1028,3 +1028,306 @@ test('annotations report an adapter that cannot query them', async () => {
   await engine.queryAnnotations()
   assert.match(errors[0] ?? '', /queryAnnotations/)
 })
+
+// ─── 21. Defaults are derived, the state store holds only selections ──────────
+
+function trackedUrlStore(initial: string) {
+  let search = initial
+  const stateStore = createUrlQueryDashboardStateStore({
+    adapter: { getSearch: () => search, setSearch: (next) => { search = next } },
+  })
+  return { stateStore, getSearch: () => search }
+}
+
+test('config defaults apply without being written to the state store', async () => {
+  const { stateStore, getSearch } = trackedUrlStore('?tab=x')
+  const { engine, calls } = setup({}, { stateStore })
+  engine.load(dashboard({
+    variables: [{ name: 'env', type: 'custom', options: { values: 'dev,prod' }, defaultValue: 'prod' }],
+    timeRange: { from: 'now-2h', to: 'now' },
+    refresh: '30s',
+    panels: [panel('p', '$env')],
+  }))
+  await settle()
+  assert.equal(getSearch(), '?tab=x')
+  assert.equal(engine.getVariable('env')?.value, 'prod')
+  assert.deepEqual(engine.getTimeRange(), { from: 'now-2h', to: 'now' })
+  assert.equal(engine.getRefresh(), '30s')
+  assert.deepEqual(calls.map((c) => [c.variables, c.timeRange?.raw]), [[{ env: 'prod' }, { from: 'now-2h', to: 'now' }]])
+})
+
+test('removing a selection from the state brings back the default', async () => {
+  const stateStore = createMemoryDashboardStateStore({ variables: { env: 'dev' } })
+  const { engine, calls } = setup({}, { stateStore })
+  engine.load(dashboard({
+    variables: [{ name: 'env', type: 'custom', options: { values: 'dev,prod' }, defaultValue: 'prod' }],
+    panels: [panel('p', '$env')],
+  }))
+  await settle()
+  stateStore.setPatch({ variables: { env: undefined } })
+  await settle()
+  assert.deepEqual(calls.map((c) => c.variables['env']), ['dev', 'prod'])
+})
+
+test('a new default time range applies at once unless one is selected', async () => {
+  const stateStore = createMemoryDashboardStateStore()
+  const { engine, calls } = setup({}, { stateStore })
+  engine.load(dashboard({ timeRange: { from: 'now-1h', to: 'now' }, panels: [panel('p')] }))
+  await settle()
+  await engine.updateDashboard({ timeRange: { from: 'now-2h', to: 'now' } })
+  assert.deepEqual(calls.map((c) => c.timeRange?.raw?.from), ['now-1h', 'now-2h'])
+
+  stateStore.setPatch({ timeRange: { from: 'now-9h', to: 'now' } })
+  await settle()
+  await engine.updateDashboard({ timeRange: { from: 'now-3h', to: 'now' } })
+  assert.equal(engine.getTimeRange()?.from, 'now-9h')
+  assert.equal(calls.length, 3)
+})
+
+// ─── 22. keepSelection ────────────────────────────────────────────────────────
+
+function selectionSetup(variables: Record<string, string | string[]>, city: Partial<VariableInput> = {}) {
+  const stateStore = createMemoryDashboardStateStore({ variables })
+  const cities: Record<string, VariableOption[]> = { KR: options('seoul', 'busan'), US: options('nyc', 'la') }
+  const { engine } = setup({
+    async metricFindQuery(_request, context) { return cities[String(context.variables['country'])] ?? [] },
+  }, { stateStore })
+  engine.load(dashboard({
+    variables: [
+      { name: 'country', type: 'custom', options: { values: 'KR,US' }, defaultValue: 'KR' },
+      { ...queryVariable('city', '$country'), keepSelection: true, ...city },
+    ],
+  }))
+  return engine
+}
+
+test('keepSelection keeps empty and unlisted selections', async () => {
+  const cases: Array<[string | string[], Partial<VariableInput>]> = [
+    [[], { multi: true }],
+    [['old', 'seoul'], { multi: true }],
+    ['', {}],
+    ['old', {}],
+  ]
+  for (const [value, config] of cases) {
+    const engine = selectionSetup({ city: value }, config)
+    await settle()
+    await engine.refreshVariables()
+    assert.deepEqual(engine.getVariable('city')?.value, value)
+  }
+})
+
+test('keepSelection still selects the first option while nothing is selected', async () => {
+  const engine = selectionSetup({})
+  await settle()
+  assert.equal(engine.getVariable('city')?.value, 'seoul')
+})
+
+test('keepSelection drops a selection that belongs to another parent value', async () => {
+  const engine = selectionSetup({ city: ['seoul', 'old'] }, { multi: true })
+  await settle()
+  engine.setVariable('country', 'US')
+  // A second resolution takes over before the first one is done
+  await engine.refreshVariables()
+  await settle()
+  assert.deepEqual(engine.getVariable('city')?.value, ['nyc'])
+
+  engine.setVariable('city', [])
+  engine.setVariable('country', 'KR')
+  await settle()
+  assert.deepEqual(engine.getVariable('city')?.value, [])
+})
+
+test('keepSelection keeps a selection that is set together with the parent', async () => {
+  const stateStore = createMemoryDashboardStateStore()
+  const { engine } = setup({ async metricFindQuery() { return options('x') } }, { stateStore })
+  engine.load(dashboard({
+    variables: [
+      { name: 'country', type: 'custom', options: { values: 'KR,US' }, defaultValue: 'KR' },
+      { ...queryVariable('city', '$country'), keepSelection: true },
+    ],
+  }))
+  await settle()
+  stateStore.setPatch({ variables: { country: 'US', city: 'linked' } })
+  await settle()
+  assert.equal(engine.getVariable('city')?.value, 'linked')
+})
+
+// ─── 23. A failed variable blocks what depends on it ──────────────────────────
+
+function failingVariable() {
+  const state = { fail: true, variableQueries: [] as unknown[] }
+  const { engine, calls } = setup({
+    async metricFindQuery(request) {
+      state.variableQueries.push(request.query)
+      if (request.query === 'country' && state.fail) throw new Error('down')
+      return options('KR')
+    },
+  })
+  engine.load(dashboard({
+    variables: [queryVariable('country', 'country'), queryVariable('city', '$country')],
+    panels: [panel('direct', '$country'), panel('indirect', '$city'), panel('other')],
+  }))
+  return { engine, calls, state }
+}
+
+test('a failed variable stops dependent variables and panels, and nothing else', async () => {
+  const { engine, calls, state } = failingVariable()
+  await settle()
+  assert.deepEqual(calls.map((c) => c.panelId), ['other'])
+  assert.deepEqual(state.variableQueries, ['country'])
+  assert.match(engine.getPanel('direct')?.error ?? '', /"country" failed: down/)
+  assert.match(engine.getPanel('indirect')?.error ?? '', /"city" failed/)
+  assert.equal(engine.getPanel('direct')?.loading, false)
+  await assert.rejects(engine.executeDataRequest({ uid: 'ds', type: 'test', query: '$country' }), { name: 'VariableFailedError' })
+  await engine.executeDataRequest({ uid: 'ds', type: 'test', query: '$country' }, { variablesOverride: { country: 'US' } })
+})
+
+test('panels recover with the variable', async () => {
+  for (const recover of ['refreshAll', 'refreshVariables', 'refreshVariable'] as const) {
+    const { engine, calls, state } = failingVariable()
+    await settle()
+    calls.length = 0
+    state.fail = false
+    await (recover === 'refreshVariable' ? engine.refreshVariable('country') : engine[recover]())
+    assert.deepEqual([engine.getPanel('direct')?.error, engine.getPanel('indirect')?.error], [null, null], recover)
+    assert.equal(calls.filter((c) => c.panelId === 'direct').length, 1, recover)
+    assert.equal(calls.filter((c) => c.panelId === 'indirect').length, 1, recover)
+  }
+})
+
+test('a variable that starts to fail keeps the data and reports the error', async () => {
+  const { engine, state } = failingVariable()
+  state.fail = false
+  await settle()
+  await engine.refreshAll()
+  state.fail = true
+  await engine.refreshVariable('country')
+  const shown = engine.getPanel('indirect')
+  assert.match(shown?.error ?? '', /failed/)
+  assert.notEqual(shown?.rawData, null)
+})
+
+// ─── 24. A new version of the loaded dashboard keeps what is unchanged ────────
+
+function versionSetup() {
+  const variableQueries: unknown[] = []
+  const context = setup({
+    async metricFindQuery(request) {
+      variableQueries.push(request.query)
+      return options('a', 'b')
+    },
+  })
+  const config = dashboard({
+    variables: [queryVariable('v', 'v'), queryVariable('w', '$v')],
+    panels: [panel('p', '$v'), panel('q'), panel('r', '$w')],
+  })
+  const reset = () => { context.calls.length = 0; variableQueries.length = 0 }
+  const queried = () => ({ panels: context.calls.map((c) => c.panelId), variables: [...variableQueries] })
+  return { ...context, config, reset, queried }
+}
+
+test('loading an equal config queries nothing and keeps the data', async () => {
+  const { engine, config, reset, queried } = versionSetup()
+  engine.load(config)
+  await settle()
+  reset()
+  const before = engine.getPanel('p')
+  engine.load(structuredClone(config))
+  assert.equal(engine.getPanel('p')?.rawData, before?.rawData)
+  assert.deepEqual(engine.getVariable('v')?.options, options('a', 'b'))
+  await settle()
+  assert.deepEqual(queried(), { panels: [], variables: [] })
+
+  engine.load(structuredClone(config), { force: true })
+  await settle()
+  assert.deepEqual(queried().panels.sort(), ['p', 'q', 'r'])
+})
+
+test('a new version queries only what it changes', async () => {
+  const { engine, config, reset, queried } = versionSetup()
+  const [p, q, r] = config.panels as [PanelInput, PanelInput, PanelInput]
+  engine.load(config)
+  await settle()
+  reset()
+
+  engine.load({ ...config, panels: [{ ...p, title: 'T', gridPos: { x: 6, y: 0, w: 6, h: 4 } }, panel('q', 'edited'), panel('new')] })
+  await settle()
+  assert.deepEqual(queried(), { panels: ['q', 'new'], variables: [] })
+  assert.equal(engine.getPanel('r'), undefined)
+  reset()
+
+  // Going back must not show a result cached for the old version
+  engine.load({ ...config, panels: [p, q, r] })
+  await settle()
+  assert.deepEqual(queried(), { panels: ['q', 'r'], variables: [] })
+  reset()
+
+  const variables = [{ ...queryVariable('v', 'v2'), defaultValue: 'b' }, queryVariable('w', '$v')]
+  engine.load({ ...config, variables })
+  await settle()
+  assert.deepEqual(queried().variables, ['v2'])
+})
+
+test('a new version follows a changed default and time range', async () => {
+  const { engine, calls } = setup()
+  const config = (value: string, from: string) => dashboard({
+    variables: [{ name: 'env', type: 'custom', options: { values: 'a,b' }, defaultValue: value }],
+    timeRange: { from, to: 'now' },
+    panels: [panel('p', '$env')],
+  })
+  const events: string[] = []
+  engine.load(config('a', 'now-1h'))
+  await settle()
+  engine.subscribe((event) => events.push(event.type))
+  engine.load(config('b', 'now-1h'))
+  await settle()
+  engine.load(config('b', 'now-2h'))
+  await settle()
+  assert.deepEqual(calls.map((c) => [c.variables['env'], c.timeRange?.raw?.from]), [['a', 'now-1h'], ['b', 'now-1h'], ['b', 'now-2h']])
+  assert.ok(events.includes('variable-changed') && events.includes('time-range-changed'))
+})
+
+test('a new version keeps running queries of unchanged panels', async () => {
+  const gate = deferred<QueryResult>()
+  const signals: Record<string, AbortSignal | undefined> = {}
+  const { engine } = setup({
+    query(request, context) {
+      signals[`${context.panelId}:${String(request.query)}`] = context.signal
+      return gate.promise
+    },
+  })
+  engine.load(dashboard({ panels: [panel('same', 'x'), panel('edited', 'old')] }))
+  await settle()
+  engine.load(dashboard({ panels: [panel('same', 'x'), panel('edited', 'new')] }))
+  await settle()
+  assert.deepEqual(Object.entries(signals).map(([key, s]) => [key, s?.aborted]), [['same:x', false], ['edited:old', true], ['edited:new', false]])
+  gate.resolve(result())
+  await settle()
+  assert.notEqual(engine.getPanel('same')?.rawData, null)
+})
+
+test('a new version finishes the work of the one it replaces', async () => {
+  const gates: Array<(value: VariableOption[]) => void> = []
+  const { engine, calls } = setup({
+    metricFindQuery: () => new Promise((resolve) => gates.push(resolve)),
+  })
+  const config = dashboard({ variables: [queryVariable('v', 'v')], panels: [panel('p', '$v')] })
+  engine.load(config)
+  await settle()
+  engine.load({ ...config, title: 'Renamed' })
+  await settle()
+  gates.forEach((open) => open(options('a')))
+  await settle()
+  assert.deepEqual(calls.map((c) => c.variables['v']), ['a'])
+})
+
+test('a config loaded after abortAll is a new visit and queries fresh data', async () => {
+  const { engine, config, reset, queried } = versionSetup()
+  engine.load(config)
+  await settle()
+  engine.abortAll()
+  reset()
+  engine.load(structuredClone(config))
+  await settle()
+  assert.deepEqual(queried().panels.sort(), ['p', 'q', 'r'])
+})

@@ -12,6 +12,7 @@ import { createBrowserDashboardStateStore } from '@loykin/dashboardkit/url-state
 import {
   DashboardGrid,
   useConfigChanged,
+  useDashboard,
   useEngineEvent,
   useLoadDashboard,
   useVariable,
@@ -234,9 +235,8 @@ const TIME_OPTIONS = [
   { label: 'Last 7d',  from: 'now-7d',  to: 'now' },
 ]
 
-function TimePicker({ stateStore }: { stateStore: DashboardStateStore }) {
-  const [current, setCurrent] = useState(() => stateStore.getSnapshot().timeRange)
-  useEffect(() => stateStore.subscribe((s) => setCurrent(s.timeRange)), [stateStore])
+function TimePicker({ engine, stateStore }: { engine: CoreEngineAPI; stateStore: DashboardStateStore }) {
+  const { timeRange: current } = useDashboard(engine)
   return (
     <select className="ex-select" style={{ width: 'auto' }}
       value={current ? `${current.from}|${current.to}` : ''}
@@ -337,7 +337,7 @@ function DashboardPage() {
         </span>
         <FilterChips engine={engine} />
         <div className="topbar-spacer" />
-        <TimePicker stateStore={stateStore} />
+        <TimePicker engine={engine} stateStore={stateStore} />
         <button className="btn" onClick={() => nav(`/dashboard/${dash}/variables`)}>⚙ Variables</button>
         <button className="btn" onClick={() => nav('/datasources')}>Datasources</button>
         <button className="btn btn-primary" onClick={addPanel}>+ Add panel</button>

@@ -74,8 +74,9 @@ test('variable engine resolves variables without a dashboard engine', async () =
 
   const changed = await varEngine.refresh()
 
-  assert.deepEqual(changed, ['country'])
-  assert.deepEqual(stateStore.getSnapshot().variables, { country: 'KR' })
+  // The default is the value from the start, and is not written to the store
+  assert.deepEqual(changed, [])
+  assert.deepEqual(stateStore.getSnapshot().variables, {})
   assert.equal(varEngine.getState()['country']?.value, 'KR')
   assert.deepEqual(varEngine.getState()['country']?.options, [{ label: 'KR', value: 'KR' }])
 })

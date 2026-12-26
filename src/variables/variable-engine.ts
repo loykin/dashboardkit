@@ -16,6 +16,7 @@ import type {
 } from '../schema'
 import { buildCtxBuiltins, resolveTimeRange } from './variable-context'
 import { createMissingDashboardDatasourceAdapter } from '../datasources'
+import { stableJson } from '../utils/stable-json'
 import type { DashboardDatasourceAdapter } from '../datasources'
 
 export const ALL_OPTION_VALUE = '$__all'
@@ -40,8 +41,12 @@ export interface VariableEngineOptions {
 export interface VariableResolution {
   /** Settles when the variable is resolved, has failed, or did not need to be resolved */
   settled(name: string): Promise<void>
-  /** The names whose value changed */
-  done: Promise<string[]>
+  done: Promise<{
+    /** The names whose value changed */
+    changed: string[]
+    /** `changed`, and the names that started or stopped failing */
+    affected: string[]
+  }>
 }
 
 export interface VariableEngine {
@@ -49,7 +54,11 @@ export interface VariableEngine {
   registerEngineVariable(config: VariableConfig): void
   /** Throws CircularDependencyError if these variables could not be loaded. Changes nothing. */
   validate(variables: VariableConfig[], engineVariable?: VariableConfig): void
-  load(variables: VariableConfig[]): void
+  /**
+   * Returns the names that have to be resolved. With `reuse`, variables that were
+   * resolved with the same definition keep their options and are left out.
+   */
+  load(variables: VariableConfig[], options?: { reuse?: boolean }): string[]
   /**
    * Resolves the `force` variables (default: all) and every variable that depends on
    * one that changed, including the `changed` ones. Independent variables run at the
@@ -61,8 +70,11 @@ export interface VariableEngine {
   refresh(): Promise<string[]>
   refreshOne(name: string): Promise<boolean>
   refreshDownstream(changedNames: string[]): Promise<string[]>
-  /** Gives a stored value the shape its config declares: an array for multi, else a string. */
-  normalizeValue(name: string, value: string | string[]): string | string[]
+  /** Current values: the stored one, or the default while nothing is stored. */
+  getValues(): Record<string, string | string[]>
+  /** Error messages of the variables whose last resolution failed. Default: all variables */
+  getFailures(names?: Iterable<string>): Record<string, string>
+  /** `getValues()` as sent to a datasource, with `$__all` expanded */
   getVariables(): Record<string, string | string[]>
   getBuiltins(timeRange?: { from: string; to: string }): Record<string, string>
   getState(): Record<string, VariableState>
@@ -82,6 +94,15 @@ function normalizeVariableValue(v: VariableConfig, value: string | string[]): st
   return values.length === 1 && values[0] === '' ? [] : values
 }
 
+export function variableFailedError(name: string, message: string): Error {
+  return Object.assign(new Error(`Variable "${name}" failed: ${message}`), { name: 'VariableFailedError' })
+}
+
+// Everything that affects the resolution of a variable
+function definitionKey({ label: _label, hide: _hide, ...definition }: VariableConfig): string {
+  return stableJson(definition)
+}
+
 export function valuesEqual(
   a: string | string[] | undefined,
   b: string | string[] | undefined,
@@ -92,8 +113,8 @@ export function valuesEqual(
   return a === b
 }
 
-function requestRefs(
-  request: DataRequestConfig | undefined,
+export function requestRefs(
+  request: Partial<Pick<DataRequestConfig, 'query' | 'options'>> | undefined,
   templateAdapter: Pick<TemplateAdapter, 'parseRefs'>,
 ): string[] {
   if (!request) return []
@@ -171,6 +192,13 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   // a response that arrives afterwards is discarded.
   const latestRuns = new Map<string, AbortController>()
 
+  // Result of the last finished resolution: an error message, or null for success.
+  // Unlike the status, it stays while the variable is loading again.
+  const outcomes = new Map<string, string | null>()
+
+  // Variables whose selection was made for other values of the variables they depend on
+  const outdatedSelections = new Set<string>()
+
   // Replaced by stop() and load(), so that running resolve() calls start nothing more
   let session = Symbol('session')
 
@@ -196,6 +224,21 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   function storedValue(vcfg: VariableConfig): string | string[] | undefined {
     const value = options.stateStore.getSnapshot().variables[vcfg.name]
     return value === undefined ? undefined : normalizeVariableValue(vcfg, value)
+  }
+
+  function currentValue(vcfg: VariableConfig): string | string[] {
+    return storedValue(vcfg) ?? normalizeVariableValue(vcfg, defaultVariableValue(vcfg))
+  }
+
+  function getValues(): Record<string, string | string[]> {
+    return Object.fromEntries(variableConfigs.map((v) => [v.name, currentValue(v)]))
+  }
+
+  function getFailures(names: Iterable<string> = outcomes.keys()): Record<string, string> {
+    return Object.fromEntries([...names].flatMap((name) => {
+      const error = outcomes.get(name)
+      return error ? [[name, error]] : []
+    }))
   }
 
   function datasourceContext(signal: AbortSignal) {
@@ -234,18 +277,9 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       : [...engineScopedConfigs, cfg]
   }
 
-  function configuredVariables(): Record<string, string | string[]> {
-    const variables: Record<string, string | string[]> = {}
-    for (const vcfg of variableConfigs) {
-      const value = storedValue(vcfg)
-      if (value !== undefined) variables[vcfg.name] = value
-    }
-    return variables
-  }
-
   // Expands $__all to allValue or array of concrete option values for datasource use
   function expandedVariables(): Record<string, string | string[]> {
-    const raw = configuredVariables()
+    const raw = getValues()
     const state = store.getState()
     const result: Record<string, string | string[]> = {}
 
@@ -274,9 +308,13 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
   function selectValue(
     vcfg: VariableConfig,
     vtDef: VariableTypePluginDef,
-    current: string | string[] | undefined,
     resolvedOptions: VariableOption[],
   ): string | string[] {
+    const current = currentValue(vcfg)
+    if (vcfg.keepSelection) {
+      const isSelected = storedValue(vcfg) !== undefined || vcfg.defaultValue !== null
+      if (isSelected && (current.length === 0 || !outdatedSelections.has(vcfg.name))) return current
+    }
     if (!vcfg.multi && typeof current === 'string' && vtDef.acceptsValue?.(current, vcfg)) return current
     return chooseVariableValue(vcfg, current, resolvedOptions)
   }
@@ -297,6 +335,10 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     try {
       const vtDef = vtMap.get(vcfg.type)
       if (!vtDef) throw new Error(`Unknown variable type: ${vcfg.type}`)
+
+      // Without the value of a parent, the options would be wrong
+      const failures = Object.entries(getFailures(requestRefs(vcfg.dataRequest, templateAdapter)))
+      if (failures[0]) throw variableFailedError(...failures[0])
 
       const cfg = options.getDashboardConfig()
       const dashboard = cfg ? { id: cfg.id, title: cfg.title } : { id: '', title: '' }
@@ -333,10 +375,11 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
 
       // P1-2: choose valid value from resolved options
       // (re-read the state: the user may have selected a value in the meantime)
-      const cur = storedValue(vcfg)
-      const newValue = selectValue(vcfg, vtDef, cur, resolvedOptions)
+      const newValue = selectValue(vcfg, vtDef, resolvedOptions)
+      outcomes.set(name, null)
+      outdatedSelections.delete(name)
 
-      if (!valuesEqual(cur, newValue)) {
+      if (!valuesEqual(currentValue(vcfg), newValue)) {
         options.stateStore.setPatch({ variables: { [name]: newValue } })
         changed = true
       }
@@ -348,6 +391,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     } catch (e) {
       if (!isLatest()) return false
       const error = e instanceof Error ? e.message : String(e)
+      outcomes.set(name, error || 'variable resolution failed')
       store.setState((s) => ({
         ...s,
         [name]: { ...s[name]!, loading: false, error, status: 'error' },
@@ -365,8 +409,8 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     const alreadyChanged = new Set(changed)
     const currentSession = session
     const changedNames = new Set<string>()
-    // Resolves to whether dependents have to follow
-    const tasks = new Map<string, Promise<boolean>>()
+    const affectedNames = new Set<string>()
+    const tasks = new Map<string, Promise<void>>()
 
     // Forced variables are loading from the start, also while they wait for a parent
     store.setState((s) => {
@@ -380,18 +424,26 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
     // Sorted order puts the tasks of all parents in place first
     for (const name of sortedVarNames) {
       const request = variableConfigs.find((v) => v.name === name)?.dataRequest
-      const parents = requestRefs(request, templateAdapter).flatMap((ref) => tasks.get(ref) ?? [])
+      const parents = requestRefs(request, templateAdapter).filter((ref) => tasks.has(ref))
+      const parentTasks = parents.map((ref) => tasks.get(ref))
       tasks.set(name, (async () => {
-        const parentChanged = (await Promise.all(parents)).includes(true)
-        if (session !== currentSession) return false
-        if ((forced.has(name) || parentChanged) && await resolveOne(name)) changedNames.add(name)
-        return alreadyChanged.has(name) || changedNames.has(name)
+        await Promise.all(parentTasks)
+        if (session !== currentSession) return
+
+        const parentChanged = parents.some((ref) => alreadyChanged.has(ref) || changedNames.has(ref))
+        // A selection that changed together with the parent was made for its new value
+        if (parentChanged && !alreadyChanged.has(name)) outdatedSelections.add(name)
+        if (!forced.has(name) && !parentChanged && !parents.some((ref) => affectedNames.has(ref))) return
+
+        const hadFailed = Boolean(outcomes.get(name))
+        if (await resolveOne(name)) changedNames.add(name)
+        if (changedNames.has(name) || Boolean(outcomes.get(name)) !== hadFailed) affectedNames.add(name)
       })())
     }
 
     return {
       async settled(name) { await tasks.get(name) },
-      done: Promise.all(tasks.values()).then(() => [...tasks.keys()].filter((name) => changedNames.has(name))),
+      done: Promise.all(tasks.values()).then(() => ({ changed: [...changedNames], affected: [...affectedNames] })),
     }
   }
 
@@ -408,24 +460,33 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       planVariables(dashboardVars, engineVariable ? withEngineVariable(engineVariable) : engineScopedConfigs)
     },
 
-    load(dashboardVars) {
+    load(dashboardVars, { reuse = false } = {}) {
       const { configs, order } = planVariables(dashboardVars, engineScopedConfigs)
       abortRuns()
+
+      const previous = store.getState()
+      const definitions = new Map(variableConfigs.map((v) => [v.name, definitionKey(v)]))
+      const reused = new Set(reuse
+        ? configs.filter((v) => previous[v.name]?.status === 'success' && definitions.get(v.name) === definitionKey(v)).map((v) => v.name)
+        : [])
       variableConfigs = configs
       sortedVarNames = order
+      for (const name of [...outcomes.keys()]) if (!reused.has(name)) outcomes.delete(name)
+      for (const name of [...outdatedSelections]) if (!reuse || !order.includes(name)) outdatedSelections.delete(name)
 
-      const initState: Record<string, ResolutionState> = {}
-      for (const v of configs) {
-        initState[v.name] = {
+      store.setState(Object.fromEntries(configs.map((v): [string, ResolutionState] => [
+        v.name,
+        {
           name: v.name,
           type: v.type,
-          options: [],
+          // The previous options stay until the new ones arrive
+          options: (reuse && previous[v.name]?.options) || [],
           loading: false,
           error: null,
-          status: 'idle',
-        }
-      }
-      store.setState(initState, true)
+          status: reused.has(v.name) ? 'success' : 'idle',
+        },
+      ])), true)
+      return order.filter((name) => !reused.has(name))
     },
 
     resolve,
@@ -440,22 +501,21 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       ), true)
     },
 
-    refresh() {
-      return resolve().done
+    async refresh() {
+      return (await resolve().done).changed
     },
 
     refreshOne(name) {
       return resolveOne(name)
     },
 
-    refreshDownstream(changedNames) {
-      return resolve({ force: [], changed: changedNames }).done
+    async refreshDownstream(changedNames) {
+      return (await resolve({ force: [], changed: changedNames }).done).changed
     },
 
-    normalizeValue(name, value) {
-      const vcfg = variableConfigs.find((v) => v.name === name)
-      return vcfg ? normalizeVariableValue(vcfg, value) : value
-    },
+    getValues,
+
+    getFailures,
 
     getVariables() {
       return expandedVariables()
@@ -472,7 +532,7 @@ export function createVariableEngine(options: VariableEngineOptions): VariableEn
       return Object.fromEntries(
         variableConfigs.map((v) => [
           v.name,
-          { ...state[v.name]!, value: storedValue(v) ?? normalizeVariableValue(v, defaultVariableValue(v)) },
+          { ...state[v.name]!, value: currentValue(v) },
         ]),
       )
     },

@@ -227,8 +227,12 @@ engine.load(saved, { statePolicy: 'preserve' }) // keeps variable selections
 
 | Value | Behaviour |
 |---|---|
-| `'preserve'` (default) | Keep current variable values, time range, and refresh interval; fill in missing ones from the config |
-| `'replace-dashboard-variables'` | Reset variable values to the config defaults |
+| `'preserve'` (default) | Keep the selected variable values, time range, and refresh interval |
+| `'replace-dashboard-variables'` | Remove the selected variable values, so that the config defaults apply |
+
+A config with the `id` of the loaded dashboard is applied as a new version of it.
+Panels and variables that did not change keep their data and are not queried
+again. Pass `force: true` to load everything from the start.
 
 ## Datasource Adapter
 
@@ -461,6 +465,14 @@ const emailType = defineVariableType({
 })
 ```
 
+Set `keepSelection: true` on a variable of any type to keep what the user
+selected, also when it is empty or not among the options. A selection that is not
+among the options is still replaced when a variable it depends on changes.
+
+If a variable fails to resolve, the variables and panels that reference it are not
+queried. They get the error `Variable "name" failed: …`, and panels keep the data
+they already show. `refreshAll()` tries failed variables again.
+
 ## State Store and URL State
 
 ```ts
@@ -477,6 +489,10 @@ engine.load(config, { statePolicy: 'preserve' })
 engine.setVariable('country', 'KR')
 stateStore.setPatch({ timeRange: { from: 'now-6h', to: 'now' }, refresh: '30s' })
 ```
+
+The state store holds what was selected. Config defaults are not written to it, so
+read current values from the engine (`getVariable()`, `getTimeRange()`,
+`getRefresh()`) or the hooks, not from `stateStore.getSnapshot()`.
 
 Variable `country` reads/writes `?var-country=KR`. Unknown URL params are
 preserved.
@@ -831,7 +847,8 @@ useEffect(() => () => engine.destroy(),  [engine])   // app-level effect
 ```
 
 Loading the same config object again after `abortAll()` continues where it
-stopped: only unfinished variables and panels are queried.
+stopped: only unfinished variables and panels are queried. Any other config object
+is a new visit and is queried completely.
 
 ### Load Order
 
@@ -839,7 +856,7 @@ stopped: only unfinished variables and panels are queried.
 their parents. A panel is queried once these variables are resolved:
 
 - the ones it references, and a `datetime` variable if there is one
-- any variable that has no value yet from the state store or a default
+- any variable that has neither a selected value nor a default
 
 If another variable then changes to a different value, the panel is queried again,
 because the adapter receives all variables. Give variables a `defaultValue` so

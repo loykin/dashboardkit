@@ -68,6 +68,9 @@ export const VariableConfigSchema = z.object({
   hide: z.enum(['none', 'label', 'variable']).default('none'),
   sort: z.enum(['none', 'alphaAsc', 'alphaDesc', 'numericAsc', 'numericDesc']).default('none'),
   refreshOnTimeRangeChange: z.boolean().default(false),
+  // Keep a selection that is empty or not among the options, until a variable it
+  // depends on changes. Otherwise it is replaced by the default or the first option.
+  keepSelection: z.boolean().optional(),
   permissions: z.array(PermissionRuleSchema).default([]),
   options: z.record(z.string(), z.unknown()).default({}),
 })
