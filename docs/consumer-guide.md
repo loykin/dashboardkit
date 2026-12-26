@@ -93,6 +93,9 @@ const datasourceAdapter: DashboardDatasourceAdapter = {
 - **Do** reference a variable as `$name` or `${name}` in the panel title, `dataRequests[].query`,
   `dataRequests[].options` or `options`. The engine reads dependencies from there, and a panel that
   does not reference a variable is not refreshed when it changes.
+- **Do** pass a `templateAdapter` ([README](../README.md#template-adapter)) if queries use another syntax,
+  such as `{{ name }}` rendered by the backend. Otherwise the engine finds no references: panels keep
+  showing data for the previous value, without an error.
 - **Do** set a `defaultValue`. Every panel waits for a variable that has no value yet.
 - **Do** set `keepSelection` if users may clear a variable or open links with values that are no longer
   listed. Otherwise such a selection is replaced.
